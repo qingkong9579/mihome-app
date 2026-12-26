@@ -1,0 +1,28 @@
+# Rust / Cargo 构建产物
+/target/
+/gen/
+**/*.rs.bk
+
+# 打包 / 发布用临时产物（Release 通过 GitHub Releases 分发，不进仓库）
+/dist/
+/release-assets/
+*.exe
+*.msi
+*.pdb
+*.zip
+*.log
+
+# 本地会话、设备标识与私有数据（绝不提交）
+session.json
+device_id.txt
+selftest.json
+tmp/
+ui/_mock.html
+
+# 含真实账号 / 设备 / 健康数据的截图（只留在本机）
+src-gpui/screens/live-*.png
+/docs/
+
+# 设计稿的浏览器 profile 等临时目录
+design-demos/_src/
+design-demos/polish/_test-*.png
