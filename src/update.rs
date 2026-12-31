@@ -347,7 +347,7 @@ pub async fn download_with_progress<F: FnMut(u64, u64)>(
     Ok(dest.to_path_buf())
 }
 
-/// 生成更新器批处理内容（纯函数，可测不产生副作用）：等待 `pid` 退出 → 用 `new_file`
+/// 生成更新器批处理内容（纯函数，可测不产生副作用）：等待 `pid` 退出 → 用 `payload`
 /// 覆盖 `exe` → 重启 → 自删。
 /// 生成更新器批处理内容（纯函数，可测不产生副作用）。
 ///
@@ -500,7 +500,7 @@ pub fn schedule_apply_windows(
     }
     #[cfg(not(windows))]
     {
-        let _ = (exe, new_file, pid);
+        let _ = (exe, payload, pid, is_installer);
         Err("自动更新目前仅支持 Windows".into())
     }
 }
