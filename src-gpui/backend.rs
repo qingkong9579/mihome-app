@@ -262,6 +262,7 @@ pub enum Cmd {
         url: String,
         version: String,
         asset_name: String,
+        sha256_url: Option<String>,
         is_zip: bool,
         is_installer: bool,
     },
@@ -1674,6 +1675,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
                                     info.phase = UpdatePhase::Available;
                                     info.asset_name = Some(rel.asset_name);
                                     info.url = Some(rel.url);
+                                    info.sha256_url = rel.sha256_url;
                                     info.is_zip = rel.is_zip;
                                     info.is_installer = rel.is_installer;
                                     info.size = rel.size;
@@ -1694,6 +1696,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
                 url,
                 version,
                 asset_name,
+                sha256_url,
                 is_zip,
                 is_installer,
             } => {
@@ -1708,6 +1711,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
                         info.latest = Some(version.clone());
                         info.asset_name = Some(asset_name.clone());
                         info.url = Some(url.clone());
+                        info.sha256_url = sha256_url.clone();
                         info.is_zip = is_zip;
                         info.is_installer = is_installer;
                         push(&ev, BackendEvent::Update(info.clone()));
@@ -1751,7 +1755,37 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
                             }),
                             Err(e) => Err(format!("下载运行时初始化失败：{e}")),
                         };
-                        let new_exe = match dl {
+                        // 若发布带 .sha256 边车：下载后、应用前先校验原始产物（setup.exe / zip）完整性。
+                        let verified: Result<PathBuf, String> = match dl {
+                            Ok(p) => match sha256_url.as_deref() {
+                                Some(surl) => {
+                                    match tokio::runtime::Builder::new_current_thread()
+                                        .enable_all()
+                                        .build()
+                                    {
+                                        Ok(rt3) => rt3.block_on(async {
+                                            match reqwest::Client::builder()
+                                                .connect_timeout(Duration::from_secs(10))
+                                                .build()
+                                            {
+                                                Ok(client) => update::fetch_and_verify_sha256(
+                                                    &client, &p, surl,
+                                                )
+                                                .await
+                                                .map(|_| p),
+                                                Err(e) => {
+                                                    Err(format!("初始化校验客户端失败：{e}"))
+                                                }
+                                            }
+                                        }),
+                                        Err(e) => Err(format!("校验运行时初始化失败：{e}")),
+                                    }
+                                }
+                                None => Ok(p),
+                            },
+                            Err(e) => Err(e),
+                        };
+                        let new_exe = match verified {
                             Ok(p) => {
                                 if is_installer {
                                     Ok(p)
@@ -2631,6 +2665,7 @@ pub fn load_settings_view() -> SettingsView {
         ai_key_saved: mihome_app::ai::api_key_saved(),
         plugin_access_key: s.plugin_access_key,
         auto_update: s.auto_update,
+        update_last_check_ms: s.update_last_check_ms,
     }
 }
 
@@ -2649,6 +2684,7 @@ pub fn save_settings_view(v: &SettingsView) -> Result<(), String> {
     s.ai_model = v.ai_model.clone();
     s.plugin_access_key = v.plugin_access_key.clone();
     s.auto_update = v.auto_update;
+    s.update_last_check_ms = v.update_last_check_ms;
     s.sanitize();
     s.save()
 }

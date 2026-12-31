@@ -69,9 +69,11 @@ cargo test --lib
 仓库已内置 `.github/workflows/release.yml`：推送 `v*` 标签（或在 Actions 里手动运行 `Release`）即会在 `windows-latest` 上 `cargo build --release`，用 **NSIS**（`installer.nsi`，学习 Argus / Tauri 的打包思路）打成 setup 安装包，并把产物作为 release 资产上传，同时用 `--generate-notes` 依据提交历史生成发布说明。
 
 **发布资产（应用内自动更新依赖命名，务必保持）**：
-- `mihome-gpui-setup-<版本>.exe` —— **NSIS 安装程序**（主发布物）。装到 `%LOCALAPPDATA%\Programs\mihome-gpui`（per-user 免 UAC），带开始菜单快捷方式、卸载器与控制面板注册表项；支持 `/S` 静默安装。`src/update.rs` 解析 `releases/latest` 时优先挑名字含 `setup` / `install` 的 `.exe`，「下载并更新」会静默运行它并 `/D=<当前 exe 目录>` 就地覆盖 —— 因为 setup 连 `assets/`（含 `go2rtc.exe`）一起写，**老用户也能自动补齐资源**，不再只换主 exe。
+- `mihome-gpui-setup-<版本>.exe` —— **NSIS 安装程序**（主发布物）。装到 `%LOCALAPPDATA%\Programs\mihome-gpui`（per-user 免 UAC），带开始菜单快捷方式、卸载器与控制面板注册表项；支持 `/S` 静默安装。`src/update.rs` 解析 `releases/latest` 时优先挑名字含 `setup` / `install` 的 `.exe`，「下载并更新」会静默运行 `setup /S`（**不传 `/D`**，由 NSIS 依注册表 `InstallLocation` 就地覆盖）—— 因为 setup 连 `assets/`（含 `go2rtc.exe`）一起写，**老用户也能自动补齐资源**。
+- `mihome-gpui-setup-<版本>.exe.sha256` —— SHA-256 边车。自动更新下载后会取回并比对，摘要不匹配则拒绝安装。
 - `mihome-gpui-win-x86_64.zip` —— 便携包（exe + `assets/brand` + `assets/tools` + `LICENSE` + `README.md` 同目录），供不想用安装器的全新安装；解压后 exe 会向上找到同目录 `assets/brand`。
 
+> 自动更新节流：进入设置页的自动检查每 12 小时最多一次（`settings.update_last_check_ms` 持久化）；手动「检查更新」不受限。
 > go2rtc.exe：`.gitignore` 排除了 `*.exe`，仓库里没有；工作流在构建前按 `go2rtc-VERSION.txt` 记录的版本从 [AlexxIT/go2rtc](https://github.com/AlexxIT/go2rtc) 自动下载 `go2rtc_win64.zip`、解出并改名 `go2rtc.exe`，同时打进 setup 安装包与 zip（拉取失败秒级报错，不浪费构建）。
 
 发版步骤：

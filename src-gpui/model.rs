@@ -844,6 +844,8 @@ pub struct SettingsView {
     pub plugin_access_key: String,
     /// 自动检查 GitHub Releases 新版本（进入设置页时触发；只访问 api.github.com）。
     pub auto_update: bool,
+    /// 上次自动检查更新的时间戳（毫秒），用于 12 小时节流。
+    pub update_last_check_ms: i64,
 }
 
 impl Default for SettingsView {
@@ -864,6 +866,7 @@ impl Default for SettingsView {
             ai_key_saved: false,
             plugin_access_key: String::new(),
             auto_update: true,
+            update_last_check_ms: 0,
         }
     }
 }

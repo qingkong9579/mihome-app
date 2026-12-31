@@ -141,6 +141,10 @@ jobs:
           & $makensis -DVERSION="$ver" -DSTAGE=installer-stage installer.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis 失败 ($LASTEXITCODE)" }
           Move-Item -Force "mihome-gpui-setup-$ver.exe" "dist/mihome-gpui-setup-$ver.exe"
+          # 生成 SHA-256 边车（供应用内自动更新下载后校验完整性）
+          $setup = "dist/mihome-gpui-setup-$ver.exe"
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          "$hash  mihome-gpui-setup-$ver.exe" | Set-Content -Encoding ascii "$setup.sha256"
           Get-ChildItem dist | ForEach-Object { "{0}  {1} bytes" -f $_.Name, $_.Length }
 
       - name: Publish release
@@ -159,6 +163,6 @@ jobs:
           } else {
             gh release create "$env:TAG" --title "$env:TAG" --generate-notes --verify-tag @flags
           }
-          # setup 安装包（自动更新主用）+ 便携 zip
-          gh release upload "$env:TAG" "dist/mihome-gpui-setup-$env:VER.exe" "dist/mihome-gpui-win-x86_64.zip" --clobber
+          # setup 安装包（自动更新主用）+ 便携 zip + SHA-256 边车
+          gh release upload "$env:TAG" "dist/mihome-gpui-setup-$env:VER.exe" "dist/mihome-gpui-setup-$env:VER.exe.sha256" "dist/mihome-gpui-win-x86_64.zip" --clobber
           gh release view "$env:TAG"

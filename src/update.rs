@@ -1,12 +1,19 @@
 //! 应用自动更新（GitHub Releases）。
 //!
-//! 流程：查询 `releases/latest` → 语义化版本比较 → 下载 exe / zip 资产 → 生成脱离本进程的
-//! 更新器脚本（Windows 不能覆盖正在运行的 exe，需先退出、再替换、再重启）。
+//! 流程：查询 `releases/latest` → 语义化版本比较 → 下载 setup 安装包（或历史裸 exe / zip）
+//! → 校验 SHA-256（若发布带 `.sha256` 边车）→ 生成脱离本进程的更新器脚本。
+//!
+//! 更新器策略（学习 Argus / Tauri 的 NSIS 思路）：
+//! - setup 安装包：等本进程退出后静默运行 `setup /S`（NSIS 按注册表 InstallLocation 就地覆盖，
+//!   连 exe + assets 一起更新），再重启、自删安装包。
+//! - 裸 exe / zip：等本进程退出后 copy 覆盖 exe，再重启、自删。
 //!
 //! 只访问 GitHub 官方 API 与 release 资产域名；不读取账号、会话、Cookie 或任何本地凭据。
-//! 下载写入数据目录下的 `update/`，校验大小与文件头后再替换。
+//! 下载写入数据目录下的 `update/`，校验大小 / 文件头 /（可选）SHA-256 后再应用。
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// 默认发布仓库（可用环境变量 MIHOME_UPDATE_REPO 覆盖，便于镜像 / 自测）。
@@ -40,6 +47,7 @@ pub struct UpdateInfo {
     pub latest: Option<String>,
     pub asset_name: Option<String>,
     pub url: Option<String>,
+    pub sha256_url: Option<String>,
     pub is_zip: bool,
     pub is_installer: bool,
     pub size: u64,
@@ -57,6 +65,7 @@ impl UpdateInfo {
             latest: None,
             asset_name: None,
             url: None,
+            sha256_url: None,
             is_zip: false,
             is_installer: false,
             size: 0,
@@ -76,6 +85,7 @@ pub struct Release {
     pub url: String,
     pub asset_name: String,
     pub size: u64,
+    pub sha256_url: Option<String>,
     pub is_zip: bool,
     pub is_installer: bool,
     pub notes: String,
@@ -115,6 +125,11 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
         }
     }
     false
+}
+
+/// 自动检查节流：距上次检查 `last_check_ms` 超过 `interval_ms` 才自动检查（手动检查不受限）。
+pub fn should_auto_check(last_check_ms: i64, now_ms: i64, interval_ms: i64) -> bool {
+    last_check_ms <= 0 || now_ms.saturating_sub(last_check_ms) >= interval_ms
 }
 
 fn exe_score(name: &str) -> u8 {
@@ -200,16 +215,35 @@ pub fn parse_release(v: &Value) -> Result<Release, String> {
             let l = asset_name.to_ascii_lowercase();
             l.contains("setup") || l.contains("install")
         };
+    // 找同名 `.sha256` 边车资产（内容是 "<hex>  <name>"），下载后取来校验完整性。
+    let sha256_url = find_sha256(assets, &asset_name);
     Ok(Release {
         version: normalize_version(tag),
         tag: tag.to_string(),
         url,
         asset_name,
         size,
+        sha256_url,
         is_zip,
         is_installer,
         notes: notes.chars().take(4000).collect(),
     })
+}
+
+/// 在 assets 里找 `<asset_name>.sha256` 边车，返回小写 hex 摘要（解析失败返回 None）。
+fn find_sha256(assets: &[Value], asset_name: &str) -> Option<String> {
+    let want = format!("{asset_name}.sha256");
+    let want_lower = want.to_ascii_lowercase();
+    for a in assets {
+        let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let url = a.get("browser_download_url").and_then(|x| x.as_str()).unwrap_or("");
+        if name.to_ascii_lowercase() != want_lower || url.is_empty() {
+            continue;
+        }
+        // 摘要内容需在下载后才知道；这里只记录 URL，实际校验时再取。
+        return Some(url.to_string());
+    }
+    None
 }
 
 /// 请求 GitHub `repos/{repo}/releases/latest` 并解析。
@@ -323,10 +357,6 @@ pub async fn download_with_progress<F: FnMut(u64, u64)>(
 ///
 /// NSIS 的 `/D=` 必须是命令行最后一个、不带引号的参数（含空格也按整行余下部分解析）。
 pub fn build_updater_script(exe: &Path, payload: &Path, pid: u32, is_installer: bool) -> String {
-    let install_dir = exe
-        .parent()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
     let mut lines: Vec<String> = vec![
         "@echo off".into(),
         "setlocal".into(),
@@ -342,11 +372,12 @@ pub fn build_updater_script(exe: &Path, payload: &Path, pid: u32, is_installer: 
         "timeout /t 1 /nobreak >nul".into(),
     ];
     if is_installer {
-        // 静默安装到当前 exe 所在目录；setup 自身随后删除。
-        lines.push(format!("\"%NEW%\" /S /D={install_dir}", install_dir = install_dir));
+        // 静默运行 setup：NSIS 按注册表 InstallLocation 就地覆盖（exe + assets），不传 /D。
+        // 万一安装失败（如目录被占用）再重试一次，然后无论如何清理安装包并重启主程序。
+        lines.push("\"%NEW%\" /S".into());
         lines.push("if %errorlevel% neq 0 (".into());
         lines.push("  timeout /t 2 /nobreak >nul".into());
-        lines.push("  \"%NEW%\" /S /D=".to_string() + &install_dir);
+        lines.push("  \"%NEW%\" /S".into());
         lines.push(")".into());
         lines.push("del \"%NEW%\" >nul 2>nul".into());
     } else {
@@ -361,6 +392,64 @@ pub fn build_updater_script(exe: &Path, payload: &Path, pid: u32, is_installer: 
     lines.push("del \"%~f0\"".into());
     lines.push(String::new());
     lines.join("\r\n")
+}
+
+/// 计算文件 SHA-256（小写 hex）。
+pub fn sha256_of_file(path: &Path) -> Result<String, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| format!("打开文件失败：{e}"))?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 128 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("读取文件失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 解析 `.sha256` 文本（形如 `<hex>  <name>` 或纯 hex），取前导 64 位 hex。
+pub fn parse_sha256_text(text: &str) -> Option<String> {
+    let tok = text.trim().split_whitespace().next()?;
+    let t = tok.to_ascii_lowercase();
+    if t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+/// 下载 `.sha256` 边车并校验已下载文件的摘要；不匹配返回错误。
+pub async fn fetch_and_verify_sha256(
+    client: &reqwest::Client,
+    artifact: &Path,
+    sha256_url: &str,
+) -> Result<(), String> {
+    if !sha256_url.starts_with("https://") {
+        return Err("校验文件地址不是 https，已拒绝".into());
+    }
+    let resp = client
+        .get(sha256_url)
+        .header("User-Agent", "mihome-gpui-updater")
+        .send()
+        .await
+        .map_err(|e| format!("下载校验文件失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("校验文件返回 HTTP {}", resp.status().as_u16()));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取校验文件失败：{e}"))?;
+    let expected = parse_sha256_text(&body).ok_or("校验文件内容不是合法的 sha256")?;
+    let actual = sha256_of_file(artifact)?;
+    if actual != expected {
+        return Err(format!(
+            "SHA-256 校验不匹配（期望 {expected}，实际 {actual}），已拒绝安装"
+        ));
+    }
+    Ok(())
 }
 
 /// 从下载的 zip 里取出体积最大的 `.exe` 条目，写到 `out_dir/mihome-update-new.exe` 并返回路径
@@ -477,15 +566,47 @@ mod tests {
         assert!(copy.contains("copy /y \"%NEW%\" \"%EXE%\""));
         assert!(copy.contains("start \"\" \"%EXE%\""));
         assert!(copy.contains("del \"%~f0\""));
-        assert!(!copy.contains("/S /D="));
-        // setup 安装变体：静默运行 setup 并 /D 到 exe 所在目录（不带引号、置于行尾）
+        assert!(!copy.contains("/S"));
+        // setup 安装变体：静默运行 setup（靠注册表 InstallLocation 就地覆盖，不传 /D），再重启、自删。
         let setup = Path::new("C:\\Users\\x\\update\\setup.exe");
         let inst = build_updater_script(exe, setup, 99, true);
         assert!(inst.contains("set \"PID=99\""));
-        assert!(inst.contains("\"%NEW%\" /S /D=C:\\Users\\x\\AppData\\Local\\Programs\\mihome-gpui"));
+        assert!(inst.contains("\"%NEW%\" /S"));
+        assert!(!inst.contains("/D="));
         assert!(inst.contains("del \"%NEW%\""));
         assert!(inst.contains("start \"\" \"%EXE%\""));
         assert!(!inst.contains("copy /y \"%NEW%\" \"%EXE%\""));
+    }
+
+    #[test]
+    fn sha256_parse_and_throttle() {
+        assert_eq!(
+            parse_sha256_text("ABCD0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123  mihome-gpui-setup.exe").as_deref(),
+            Some("abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123")
+        );
+        assert_eq!(parse_sha256_text("not-a-hash file").as_deref(), None);
+        assert_eq!(parse_sha256_text("").as_deref(), None);
+        // 纯 hex 也接受
+        let h = "a".repeat(64);
+        assert_eq!(parse_sha256_text(&h).as_deref(), Some(h.as_str()));
+        // 节流：从未检查 / 超过间隔才自动检查
+        assert!(should_auto_check(0, 1000, 100));
+        assert!(should_auto_check(100, 1000, 100));
+        assert!(!should_auto_check(950, 1000, 100));
+    }
+
+    #[test]
+    fn parse_release_finds_setup_sha256_sidecar() {
+        let v = json!({
+            "tag_name": "v0.6.0",
+            "assets": [
+                {"name": "mihome-gpui-setup-0.6.0.exe", "browser_download_url": "https://x/setup.exe", "size": 17000000},
+                {"name": "mihome-gpui-setup-0.6.0.exe.sha256", "browser_download_url": "https://x/setup.exe.sha256", "size": 100}
+            ]
+        });
+        let r = parse_release(&v).unwrap();
+        assert!(r.is_installer);
+        assert_eq!(r.sha256_url.as_deref(), Some("https://x/setup.exe.sha256"));
     }
 
     #[test]

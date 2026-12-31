@@ -2,12 +2,17 @@
 
 ## 0.5.1 — 2026-12-31（改为 NSIS setup 安装包）
 
-学习 Argus / Tauri 的打包思路，把发布从「裸 exe + zip」改为「**NSIS setup 安装包 + 便携 zip**」，并让应用内自动更新改为下载并静默运行 setup。
+学习 Argus / Tauri 的打包思路，把发布从「裸 exe + zip」改为「**NSIS setup 安装包 + 便携 zip**」，并把应用内自动更新重新规划为「setup 静默安装 + SHA-256 校验 + 节流检查」。
 
-- **新增 `installer.nsi`**：MUI2 向导，per-user 安装到 `%LOCALAPPDATA%\Programs\mihome-gpui`（免 UAC），打包 exe + `assets/brand` + `assets/tools`（含 go2rtc.exe）+ LICENSE + README，写开始菜单快捷方式、卸载器与 HKCU 控制面板注册表项；支持 `/S` 静默安装。已用 NSIS 3.13 本地编译验证（产出 ~17.5 MB setup，install + uninstall 两段齐全）。
-- **`src/update.rs` 改为 setup 优先**：`parse_release` 现在优先挑名字含 `setup` / `install` 的 `.exe`（`is_installer`）；`build_updater_script` / `schedule_apply_windows` 新增安装分支——等旧进程退出后静默运行 `setup /S /D=<当前 exe 目录>`，连 assets 一起覆盖，再重启、自删。这样**老用户也能自动补齐资源（含 go2rtc.exe）**，不再是只换主 exe。仍兼容裸 exe（copy 覆盖）与 zip（解出 exe）两种历史资产。
-- **发布 CI**：`release.yml` 增加 `choco install nsis` 与 `makensis` 步骤，产出 `mihome-gpui-setup-<版本>.exe` 与 `mihome-gpui-win-x86_64.zip` 两个资产（不再单独上传裸 exe）。
-- 测试：根库 **55 passed**（新增 setup 资产优先级、copy/installer 两种更新器脚本内容测试）。
+- **新增 `installer.nsi`**：MUI2 向导，per-user 安装到 `%LOCALAPPDATA%\Programs\mihome-gpui`（免 UAC），打包 exe + `assets/brand` + `assets/tools`（含 go2rtc.exe）+ LICENSE + README，写开始菜单快捷方式、卸载器与 HKCU 控制面板注册表项；支持 `/S` 静默安装。已用 NSIS 3.13 本地编译验证。
+- **自动更新重新规划（`src/update.rs`）**：
+  - `parse_release` 优先挑名字含 `setup` / `install` 的 `.exe`（`is_installer`），并识别同名 `.sha256` 边车（`sha256_url`）。
+  - **完整性校验**：下载后若存在 `.sha256` 边车，`fetch_and_verify_sha256` 取回并比对 SHA-256，不匹配则拒绝安装。
+  - **安装策略**：更新器脚本改为等本进程退出后静默运行 `setup /S`（**不再传 `/D`**，由 NSIS 依注册表 `InstallLocation` 就地覆盖，连 exe + assets 一起更新），再重启、自删。裸 exe / zip 仍走 copy / 解出 exe 的历史路径。
+  - **节流**：新增 `should_auto_check`，自动检查每 12 小时最多一次（`settings.update_last_check_ms` 持久化）；手动「检查更新」不受限并刷新时间戳。
+- **发布 CI**：`release.yml` 增加 `choco install nsis` + `makensis`，并生成 `mihome-gpui-setup-<版本>.exe.sha256` 边车；上传 setup 安装包 + sha256 + 便携 zip 三个资产（不再单独上传裸 exe）。
+- **发布收敛**：删除旧的 v0.5.0（裸 exe+zip 版），只保留 v0.5.1 作为 setup 版。
+- 测试：根库 **57 passed**（新增 setup 优先级 / sha256 边车解析 / sha256 文本与节流 / copy+installer 两种更新器脚本测试）。
 
 ## 0.5.0 — 2026-12-31（下拉框浮层修复 · 应用自动更新 · 发布 CI）
 

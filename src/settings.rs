@@ -45,6 +45,8 @@ pub struct Settings {
     pub plugin_access_key: String,
     /// 启动 / 进入设置页时自动检查 GitHub Releases 新版本（只访问 api.github.com，不上传任何本机数据）。
     pub auto_update: bool,
+    /// 上一次自动检查更新的时间戳（毫秒）；用于节流（默认每 12 小时最多自动检查一次）。
+    pub update_last_check_ms: i64,
 }
 
 impl Default for Settings {
@@ -68,6 +70,7 @@ impl Default for Settings {
             ai_model: "deepseek-chat".into(),
             plugin_access_key: String::new(),
             auto_update: true,
+            update_last_check_ms: 0,
         }
     }
 }

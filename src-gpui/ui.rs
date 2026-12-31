@@ -735,10 +735,13 @@ impl InstrumentApp {
 
     // ───────────────────────── 动作 ─────────────────────────
 
-    /// 手动检查 GitHub Releases 新版本。
+    /// 手动检查 GitHub Releases 新版本（不受 12 小时节流限制，并刷新节流时间戳）。
     pub(crate) fn check_update(&mut self, cx: &mut Context<Self>) {
         self.state.update.phase = mihome_app::update::UpdatePhase::Checking;
         self.state.update.error = None;
+        self.state.update_checked_once = true;
+        self.state.settings.update_last_check_ms = mihome_app::store::now_ms();
+        let _ = crate::backend::save_settings_view(&self.state.settings);
         self.backend.send(Cmd::CheckUpdate);
         cx.notify();
     }
@@ -752,7 +755,11 @@ impl InstrumentApp {
         self.backend.send(Cmd::DownloadUpdate {
             url,
             version,
-            asset_name: info.asset_name.clone().unwrap_or_else(|| "mihome-gpui.exe".into()),
+            asset_name: info
+                .asset_name
+                .clone()
+                .unwrap_or_else(|| "mihome-gpui-setup.exe".into()),
+            sha256_url: info.sha256_url.clone(),
             is_zip: info.is_zip,
             is_installer: info.is_installer,
         });
@@ -1190,12 +1197,20 @@ impl InstrumentApp {
                         }
                         this.ensure_selected_generic();
                         this.ensure_camera_selected();
-                        // 进入设置页时按设置自动检查一次更新（本次运行只查一次）。
+                        // 进入设置页时按设置自动检查更新：本次运行只查一次，且距上次自动检查
+                        // 满 12 小时才触发（节流，避免频繁访问 GitHub API）。
                         if this.state.page == Page::Settings
                             && this.state.settings.auto_update
                             && !this.state.update_checked_once
+                            && mihome_app::update::should_auto_check(
+                                this.state.settings.update_last_check_ms,
+                                mihome_app::store::now_ms(),
+                                12 * 3600 * 1000,
+                            )
                         {
                             this.state.update_checked_once = true;
+                            this.state.settings.update_last_check_ms = mihome_app::store::now_ms();
+                            let _ = crate::backend::save_settings_view(&this.state.settings);
                             this.state.update.phase = mihome_app::update::UpdatePhase::Checking;
                             this.backend.send(Cmd::CheckUpdate);
                         }
