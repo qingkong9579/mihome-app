@@ -86,6 +86,35 @@ cargo test --lib
 > 本地打安装包：装好 NSIS 后 `makensis -DVERSION=0.5.1 -DSTAGE=installer-stage installer.nsi`（`installer-stage` 需含 exe、`assets/brand`、`assets/tools`、`icons/icon.ico`、`LICENSE`、`README.md`）。
 > 想让某个仓库 / 分支单独自测：设环境变量 `MIHOME_UPDATE_REPO=owner/repo`（默认 `qingkong9579/mihome-app`）。自动更新只访问 `api.github.com` 与 release 资产域名，不上传任何本机数据。
 
+## macOS 构建（GitHub Actions）
+
+仓库新增 `.github/workflows/macos.yml`，可在 Actions 里手动运行 `macOS Build`，选择 `both` / `arm64` / `x86_64`。它学习 [YunZiA/xiaomi-interconnect](https://github.com/YunZiA/xiaomi-interconnect) 的 macOS 打包思路，用 `scripts/package_macos.sh` 生成：
+
+```text
+dist/mihome-gpui-<版本>-macos-<arch>.zip
+dist/mihome-gpui-<版本>-macos-<arch>.zip.sha256
+dist/mihome-gpui-<版本>-macos-<arch>.dmg
+dist/mihome-gpui-<版本>-macos-<arch>.dmg.sha256
+```
+
+包内是标准 `MiHomeDevice.app`：
+
+```text
+MiHomeDevice.app/Contents/MacOS/mihome-gpui
+MiHomeDevice.app/Contents/Info.plist
+MiHomeDevice.app/Contents/Resources/AppIcon.icns
+MiHomeDevice.app/Contents/Resources/assets/brand/...
+MiHomeDevice.app/Contents/Resources/assets/tools/go2rtc
+MiHomeDevice.app/Contents/Resources/assets/tools/go2rtc-LICENSE.txt
+MiHomeDevice.app/Contents/Resources/assets/tools/go2rtc-VERSION.txt
+```
+
+说明：
+- CI 使用 `macos-latest`，可原生构建 Apple Silicon `arm64`，并交叉构建 Intel `x86_64`。
+- go2rtc 按 `assets/tools/go2rtc-VERSION.txt` 里的版本从 [AlexxIT/go2rtc](https://github.com/AlexxIT/go2rtc) 下载对应 macOS tar.gz，解出 `go2rtc_darwin_arm64` / `go2rtc_darwin_amd64` 后改名成 `go2rtc` 放进 `.app`。
+- 未配置 Apple Developer ID 时使用 ad-hoc 签名（`codesign -`），能本机运行，但下载后可能被 Gatekeeper 拦截；首次打开可用右键「打开」或 `xattr -dr com.apple.quarantine /Applications/MiHomeDevice.app`。要正式发布仍需 Developer ID 签名 + Apple 公证。
+- macOS 上自动更新目前仍只在 Windows 侧支持安装；macOS 产物用于构建验证与手动安装。
+
 ## 数据与隐私
 
 | 内容 | 位置 |

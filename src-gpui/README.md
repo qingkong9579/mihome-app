@@ -20,7 +20,9 @@ cargo build --release --manifest-path src-gpui\Cargo.toml
 cargo test  --manifest-path src-gpui\Cargo.toml
 ```
 
-产物为 `target\debug\mihome-gpui.exe` 或 `target\release\mihome-gpui.exe`。运行时界面图片从 `assets\brand` 读取：开发时自动向上查找仓库的 `assets\brand`，发布 zip 中则把它放在 exe 同级的 `assets\brand`。不要只拷贝 exe 而漏掉素材目录。摄像头取流还需要 `assets\tools\go2rtc.exe`（含 `go2rtc-LICENSE.txt` / `go2rtc-VERSION.txt`）：程序依次查找 `MIHOME_GO2RTC`、数据目录 `camera\go2rtc.exe`、exe 各祖先目录的 `go2rtc.exe` / `tools\go2rtc.exe` / `assets\tools\go2rtc.exe` / `bin\go2rtc.exe` 以及当前目录的 `assets\tools\go2rtc.exe`。
+产物为 `target\debug\mihome-gpui.exe` 或 `target\release\mihome-gpui.exe`（macOS 为 `target/debug/mihome-gpui` / `target/release/mihome-gpui`）。运行时界面图片从 `assets/brand` 读取：开发时自动向上查找仓库的 `assets/brand`，macOS `.app` 还会查找 `Contents/Resources/assets/brand`。不要只拷贝 exe 而漏掉素材目录。摄像头取流还需要 go2rtc：Windows 为 `assets/tools/go2rtc.exe`，macOS 为 `assets/tools/go2rtc`；程序依次查找 `MIHOME_GO2RTC`、数据目录 `camera/<go2rtc>`、exe 各祖先目录的 `<go2rtc>` / `tools/<go2rtc>` / `assets/tools/<go2rtc>` / `Resources/assets/tools/<go2rtc>` / `bin/<go2rtc>` 以及当前目录的 `assets/tools/<go2rtc>`。
+
+macOS 可通过 `.github/workflows/macos.yml` 手动构建 `MiHomeDevice.app`、`.zip` 与 `.dmg`。脚本为 `scripts/package_macos.sh`，支持 `--arch arm64|x86_64`；CI 会按 `assets/tools/go2rtc-VERSION.txt` 下载对应 go2rtc macOS tar.gz 并放入 `.app`。未配置 Apple Developer ID 时使用 ad-hoc 签名，下载后可能需要右键「打开」或清除 quarantine。
 
 ### 环境变量
 
