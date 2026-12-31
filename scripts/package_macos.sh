@@ -148,6 +148,9 @@ download_go2rtc() {
         tar -xzf "$tmp/go2rtc.tar.gz" -C "$tmp"
         local found
         found="$(find "$tmp" -type f -name 'go2rtc' | head -1 || true)"
+        if [[ -z "$found" ]]; then
+            found="$(find "$tmp" -type f -name 'go2rtc_darwin_*' | head -1 || true)"
+        fi
         if [[ -n "$found" ]]; then
             cp "$found" "$out"
             chmod +x "$out"
