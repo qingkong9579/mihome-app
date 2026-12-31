@@ -66,20 +66,23 @@ cargo test --lib
 
 ## 发布（Release / 自动更新）
 
-仓库已内置 `.github/workflows/release.yml`：推送 `v*` 标签（或在 Actions 里手动运行 `Release`）即会在 `windows-latest` 上 `cargo build --release`，并把产物作为 release 资产上传，同时用 `--generate-notes` 依据提交历史生成发布说明。
+仓库已内置 `.github/workflows/release.yml`：推送 `v*` 标签（或在 Actions 里手动运行 `Release`）即会在 `windows-latest` 上 `cargo build --release`，用 **NSIS**（`installer.nsi`，学习 Argus / Tauri 的打包思路）打成 setup 安装包，并把产物作为 release 资产上传，同时用 `--generate-notes` 依据提交历史生成发布说明。
 
-**资产命名约定（应用内自动更新依赖它，务必保持）**：
-- `mihome-gpui.exe` —— 裸 exe。`src/update.rs` 解析 `releases/latest` 时优先挑名字含 `gpui` / `win` / `x86_64` / `64` 的 `.exe`，这个命名得分最高，供已安装用户「下载并更新」时**就地替换 exe**（assets 沿用磁盘上已有的那份）。
-- `mihome-gpui-win-x86_64.zip` —— 完整包（exe + `assets/brand` + `assets/tools` + `LICENSE` + `README.md` 同目录），供**全新安装**；解压后 exe 会向上找到同目录的 `assets/brand`。因 `.gitignore` 排除了 `*.exe`，`assets/tools/go2rtc.exe` 不在仓库里，工作流会在构建前按 `go2rtc-VERSION.txt` 记录的版本从 [AlexxIT/go2rtc](https://github.com/AlexxIT/go2rtc) 自动下载 `go2rtc_win64.zip`、解出 `go2rtc_windows_amd64.exe` 并改名成 `go2rtc.exe` 一并打进 zip，让摄像头预览开箱即用（拉取失败会快速报错，不会白跑一次完整构建）。
+**发布资产（应用内自动更新依赖命名，务必保持）**：
+- `mihome-gpui-setup-<版本>.exe` —— **NSIS 安装程序**（主发布物）。装到 `%LOCALAPPDATA%\Programs\mihome-gpui`（per-user 免 UAC），带开始菜单快捷方式、卸载器与控制面板注册表项；支持 `/S` 静默安装。`src/update.rs` 解析 `releases/latest` 时优先挑名字含 `setup` / `install` 的 `.exe`，「下载并更新」会静默运行它并 `/D=<当前 exe 目录>` 就地覆盖 —— 因为 setup 连 `assets/`（含 `go2rtc.exe`）一起写，**老用户也能自动补齐资源**，不再只换主 exe。
+- `mihome-gpui-win-x86_64.zip` —— 便携包（exe + `assets/brand` + `assets/tools` + `LICENSE` + `README.md` 同目录），供不想用安装器的全新安装；解压后 exe 会向上找到同目录 `assets/brand`。
+
+> go2rtc.exe：`.gitignore` 排除了 `*.exe`，仓库里没有；工作流在构建前按 `go2rtc-VERSION.txt` 记录的版本从 [AlexxIT/go2rtc](https://github.com/AlexxIT/go2rtc) 自动下载 `go2rtc_win64.zip`、解出并改名 `go2rtc.exe`，同时打进 setup 安装包与 zip（拉取失败秒级报错，不浪费构建）。
 
 发版步骤：
-1. 更新两处版本号：根 `Cargo.toml` 与 `src-gpui/Cargo.toml` 的 `version`（两者保持一致）。
-2. 提交后打标签并推送：`git tag v0.5.0 && git push origin v0.5.0`。
-3. 等 Actions 跑完，release 页面会自动出现上面两个资产；应用下次进入设置页即可检测到新版本。
+1. 更新两处版本号：根 `Cargo.toml` 与 `src-gpui/Cargo.toml` 的 `version`（保持一致），并同步 `Cargo.lock`。
+2. 提交后打标签并推送：`git tag v0.5.1 && git push origin main v0.5.1`。
+3. 等 Actions 跑完，release 页面出现上面两个资产；旧版应用下次进设置页即可检测到新版并走 setup 静默升级。
 
 手动补发（不新建标签，覆盖已有 release 的资产）：在 Actions 里运行 `Release`，填 `tag` 输入框即可（脚本对已存在的 release 走 `gh release upload --clobber`）。
 
-> 想让某个仓库 / 分支单独自测：设环境变量 `MIHOME_UPDATE_REPO=owner/repo`（默认 `qingkong9579/mihome-app`）。自动更新只会访问 `api.github.com` 与 release 资产域名，不上传任何本机数据。
+> 本地打安装包：装好 NSIS 后 `makensis -DVERSION=0.5.1 -DSTAGE=installer-stage installer.nsi`（`installer-stage` 需含 exe、`assets/brand`、`assets/tools`、`icons/icon.ico`、`LICENSE`、`README.md`）。
+> 想让某个仓库 / 分支单独自测：设环境变量 `MIHOME_UPDATE_REPO=owner/repo`（默认 `qingkong9579/mihome-app`）。自动更新只访问 `api.github.com` 与 release 资产域名，不上传任何本机数据。
 
 ## 数据与隐私
 

@@ -754,6 +754,7 @@ impl InstrumentApp {
             version,
             asset_name: info.asset_name.clone().unwrap_or_else(|| "mihome-gpui.exe".into()),
             is_zip: info.is_zip,
+            is_installer: info.is_installer,
         });
         self.state.update.phase = mihome_app::update::UpdatePhase::Downloading;
         self.state.update.downloaded = 0;

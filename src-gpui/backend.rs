@@ -263,6 +263,7 @@ pub enum Cmd {
         version: String,
         asset_name: String,
         is_zip: bool,
+        is_installer: bool,
     },
     Logout,
 }
@@ -1674,6 +1675,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
                                     info.asset_name = Some(rel.asset_name);
                                     info.url = Some(rel.url);
                                     info.is_zip = rel.is_zip;
+                                    info.is_installer = rel.is_installer;
                                     info.size = rel.size;
                                     info.notes = rel.notes;
                                 } else {
@@ -1693,6 +1695,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
                 version,
                 asset_name,
                 is_zip,
+                is_installer,
             } => {
                 // 下载安装包到数据目录 update/，就绪后用更新器替换并重启（Windows）。
                 let ev = events.clone();
@@ -1706,11 +1709,14 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
                         info.asset_name = Some(asset_name.clone());
                         info.url = Some(url.clone());
                         info.is_zip = is_zip;
+                        info.is_installer = is_installer;
                         push(&ev, BackendEvent::Update(info.clone()));
 
                         let dest_dir = store::dir().join("update");
                         let _ = std::fs::create_dir_all(&dest_dir);
-                        let raw = dest_dir.join(if is_zip {
+                        let raw = dest_dir.join(if is_installer {
+                            format!("mihome-setup-{version}.exe")
+                        } else if is_zip {
                             format!("mihome-update-{version}.zip")
                         } else {
                             format!("mihome-update-{version}.exe")
@@ -1747,7 +1753,9 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
                         };
                         let new_exe = match dl {
                             Ok(p) => {
-                                if is_zip {
+                                if is_installer {
+                                    Ok(p)
+                                } else if is_zip {
                                     update::extract_exe_from_zip(&p, &dest_dir)
                                 } else {
                                     Ok(p)
@@ -1768,6 +1776,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
                                             &cur,
                                             &exe_new,
                                             std::process::id(),
+                                            is_installer,
                                         )
                                         .is_ok()
                                         {

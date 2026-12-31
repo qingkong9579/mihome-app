@@ -47,6 +47,10 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Install NSIS
+        # 用于把 exe + assets 打成 setup 安装包（学习 Argus / Tauri 的 NSIS 打包思路）
+        run: choco install nsis -y --no-progress
+
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -103,6 +107,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ steps.tag.outputs.version }}"
+          # 1) 便携 zip（exe + assets 同目录，供不想用安装器的用户）
           $stage = "dist/mihome-gpui-win-x86_64"
           New-Item -ItemType Directory -Force -Path "$stage/assets/brand" | Out-Null
           New-Item -ItemType Directory -Force -Path "$stage/assets/tools" | Out-Null
@@ -111,17 +116,30 @@ jobs:
           Copy-Item "assets/tools/*" "$stage/assets/tools/" -Recurse -Force
           Copy-Item "LICENSE" "$stage/LICENSE" -Force
           Copy-Item "README.md" "$stage/README.md" -Force
-          # 裸 exe（供应用内自动更新就地替换）——名字含 gpui，得分最高
-          Copy-Item "target/release/mihome-gpui.exe" "dist/mihome-gpui.exe" -Force
-          # zip 完整包（供全新安装：exe + assets 同目录）
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/mihome-gpui-win-x86_64.zip" -Force
-          Get-ChildItem -Recurse dist | ForEach-Object { $_.FullName }
+
+          # 2) NSIS setup 安装包（自动更新下载并静默运行它，连 assets 一起覆盖）
+          $inst = "installer-stage"
+          New-Item -ItemType Directory -Force -Path "$inst/assets/brand" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$inst/assets/tools" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$inst/icons" | Out-Null
+          Copy-Item "target/release/mihome-gpui.exe" "$inst/mihome-gpui.exe"
+          Copy-Item "assets/brand/*" "$inst/assets/brand/" -Recurse -Force
+          Copy-Item "assets/tools/*" "$inst/assets/tools/" -Recurse -Force
+          Copy-Item "icons/icon.ico" "$inst/icons/icon.ico" -Force
+          Copy-Item "LICENSE" "$inst/LICENSE" -Force
+          Copy-Item "README.md" "$inst/README.md" -Force
+          & makensis -DVERSION="$ver" -DSTAGE=installer-stage installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis 失败 ($LASTEXITCODE)" }
+          Move-Item -Force "mihome-gpui-setup-$ver.exe" "dist/mihome-gpui-setup-$ver.exe"
+          Get-ChildItem dist | ForEach-Object { "{0}  {1} bytes" -f $_.Name, $_.Length }
 
       - name: Publish release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.tag.outputs.tag }}
+          VER: ${{ steps.tag.outputs.version }}
           PRERELEASE: ${{ github.event.inputs.prerelease }}
         run: |
           $flags = @()
@@ -132,6 +150,6 @@ jobs:
           } else {
             gh release create "$env:TAG" --title "$env:TAG" --generate-notes --verify-tag @flags
           }
-          # 覆盖式上传两个资产
-          gh release upload "$env:TAG" "dist/mihome-gpui.exe" "dist/mihome-gpui-win-x86_64.zip" --clobber
+          # setup 安装包（自动更新主用）+ 便携 zip
+          gh release upload "$env:TAG" "dist/mihome-gpui-setup-$env:VER.exe" "dist/mihome-gpui-win-x86_64.zip" --clobber
           gh release view "$env:TAG"

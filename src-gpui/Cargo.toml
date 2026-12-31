@@ -1,6 +1,6 @@
 [package]
 name = "mihome-gpui"
-version = "0.5.0"
+version = "0.5.1"
 description = "米家设备 · 原生仪器台（Rust + GPUI Kit）"
 edition = "2021"
 publish = false

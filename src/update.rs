@@ -41,6 +41,7 @@ pub struct UpdateInfo {
     pub asset_name: Option<String>,
     pub url: Option<String>,
     pub is_zip: bool,
+    pub is_installer: bool,
     pub size: u64,
     pub notes: String,
     pub error: Option<String>,
@@ -57,6 +58,7 @@ impl UpdateInfo {
             asset_name: None,
             url: None,
             is_zip: false,
+            is_installer: false,
             size: 0,
             notes: String::new(),
             error: None,
@@ -75,6 +77,7 @@ pub struct Release {
     pub asset_name: String,
     pub size: u64,
     pub is_zip: bool,
+    pub is_installer: bool,
     pub notes: String,
 }
 
@@ -116,7 +119,10 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
 
 fn exe_score(name: &str) -> u8 {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("gpui") {
+    // setup 安装包优先（应用内自动更新会静默运行它，连 assets 一起覆盖）。
+    if lower.contains("setup") || lower.contains("install") {
+        5
+    } else if lower.contains("gpui") {
         3
     } else if lower.contains("win") || lower.contains("x86") || lower.contains("64") {
         2
@@ -189,6 +195,11 @@ pub fn parse_release(v: &Value) -> Result<Release, String> {
         .unwrap_or("")
         .to_string();
     let size = chosen.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+    let is_installer = !is_zip
+        && {
+            let l = asset_name.to_ascii_lowercase();
+            l.contains("setup") || l.contains("install")
+        };
     Ok(Release {
         version: normalize_version(tag),
         tag: tag.to_string(),
@@ -196,6 +207,7 @@ pub fn parse_release(v: &Value) -> Result<Release, String> {
         asset_name,
         size,
         is_zip,
+        is_installer,
         notes: notes.chars().take(4000).collect(),
     })
 }
@@ -303,31 +315,52 @@ pub async fn download_with_progress<F: FnMut(u64, u64)>(
 
 /// 生成更新器批处理内容（纯函数，可测不产生副作用）：等待 `pid` 退出 → 用 `new_file`
 /// 覆盖 `exe` → 重启 → 自删。
-pub fn build_updater_script(exe: &Path, new_file: &Path, pid: u32) -> String {
-    [
-        "@echo off",
-        "setlocal",
-        &format!("set \"NEW={}\"", new_file.display()),
-        &format!("set \"EXE={}\"", exe.display()),
-        &format!("set \"PID={}\"", pid),
-        ":wait",
-        "tasklist /FI \"PID eq %PID%\" 2>nul | findstr /R /C:\" %PID% \" >nul",
-        "if %errorlevel%==0 (",
-        "  timeout /t 1 /nobreak >nul",
-        "  goto wait",
-        ")",
-        "timeout /t 1 /nobreak >nul",
-        ":copy",
-        "copy /y \"%NEW%\" \"%EXE%\" >nul 2>nul",
-        "if %errorlevel% neq 0 (",
-        "  timeout /t 1 /nobreak >nul",
-        "  goto copy",
-        ")",
-        "start \"\" \"%EXE%\"",
-        "del \"%~f0\"",
-        "",
-    ]
-    .join("\r\n")
+/// 生成更新器批处理内容（纯函数，可测不产生副作用）。
+///
+/// - `is_installer == true`：`payload` 是 NSIS setup.exe。等 `pid` 退出后静默运行
+///   `setup /S /D=<exe 所在目录>`（连 exe + assets 一起覆盖），再重启、自删。
+/// - `is_installer == false`：`payload` 是裸 exe。等 `pid` 退出后 copy 覆盖 exe，再重启、自删。
+///
+/// NSIS 的 `/D=` 必须是命令行最后一个、不带引号的参数（含空格也按整行余下部分解析）。
+pub fn build_updater_script(exe: &Path, payload: &Path, pid: u32, is_installer: bool) -> String {
+    let install_dir = exe
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let mut lines: Vec<String> = vec![
+        "@echo off".into(),
+        "setlocal".into(),
+        format!("set \"NEW={}\"", payload.display()),
+        format!("set \"EXE={}\"", exe.display()),
+        format!("set \"PID={}\"", pid),
+        ":wait".into(),
+        "tasklist /FI \"PID eq %PID%\" 2>nul | findstr /R /C:\" %PID% \" >nul".into(),
+        "if %errorlevel%==0 (".into(),
+        "  timeout /t 1 /nobreak >nul".into(),
+        "  goto wait".into(),
+        ")".into(),
+        "timeout /t 1 /nobreak >nul".into(),
+    ];
+    if is_installer {
+        // 静默安装到当前 exe 所在目录；setup 自身随后删除。
+        lines.push(format!("\"%NEW%\" /S /D={install_dir}", install_dir = install_dir));
+        lines.push("if %errorlevel% neq 0 (".into());
+        lines.push("  timeout /t 2 /nobreak >nul".into());
+        lines.push("  \"%NEW%\" /S /D=".to_string() + &install_dir);
+        lines.push(")".into());
+        lines.push("del \"%NEW%\" >nul 2>nul".into());
+    } else {
+        lines.push(":copy".into());
+        lines.push("copy /y \"%NEW%\" \"%EXE%\" >nul 2>nul".into());
+        lines.push("if %errorlevel% neq 0 (".into());
+        lines.push("  timeout /t 1 /nobreak >nul".into());
+        lines.push("  goto copy".into());
+        lines.push(")".into());
+    }
+    lines.push("start \"\" \"%EXE%\"".into());
+    lines.push("del \"%~f0\"".into());
+    lines.push(String::new());
+    lines.join("\r\n")
 }
 
 /// 从下载的 zip 里取出体积最大的 `.exe` 条目，写到 `out_dir/mihome-update-new.exe` 并返回路径
@@ -351,15 +384,20 @@ pub fn extract_exe_from_zip(zip_path: &Path, out_dir: &Path) -> Result<PathBuf, 
 
 /// 写出并脱离本进程启动 Windows 更新器；返回脚本路径。调用方随后应退出本进程。
 /// 非 Windows 返回错误。
-pub fn schedule_apply_windows(exe: &Path, new_file: &Path, pid: u32) -> Result<PathBuf, String> {
+pub fn schedule_apply_windows(
+    exe: &Path,
+    payload: &Path,
+    pid: u32,
+    is_installer: bool,
+) -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
-        let script_dir = new_file
+        let script_dir = payload
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(std::env::temp_dir);
         let script = script_dir.join(format!("mihome-update-{}.bat", std::process::id()));
-        std::fs::write(&script, build_updater_script(exe, new_file, pid))
+        std::fs::write(&script, build_updater_script(exe, payload, pid, is_installer))
             .map_err(|e| format!("写入更新器脚本失败：{e}"))?;
         // 脱离本进程启动更新器（新窗口），随后调用方退出。
         use std::os::windows::process::CommandExt;
@@ -429,17 +467,40 @@ mod tests {
     }
 
     #[test]
-    fn updater_script_waits_then_copies_and_restarts() {
-        // 纯内容生成，不写盘、不启动 cmd，避免测试副作用。
-        let exe = Path::new("C:\\Program\\mihome-gpui.exe");
-        let new = Path::new("C:\\Users\\x\\update\\new-mihome-gpui.exe");
-        let body = build_updater_script(exe, new, 4242);
-        assert!(body.contains("set \"PID=4242\""));
-        assert!(body.contains("tasklist /FI \"PID eq %PID%\""));
-        assert!(body.contains("copy /y \"%NEW%\" \"%EXE%\""));
-        assert!(body.contains("start \"\" \"%EXE%\""));
-        assert!(body.contains("del \"%~f0\""));
-        assert!(body.contains("new-mihome-gpui.exe"));
+    fn updater_script_copy_variant_and_installer_variant() {
+        let exe = Path::new("C:\\Users\\x\\AppData\\Local\\Programs\\mihome-gpui\\mihome-gpui.exe");
+        // 裸 exe 复制变体
+        let new = Path::new("C:\\Users\\x\\update\\new.exe");
+        let copy = build_updater_script(exe, new, 4242, false);
+        assert!(copy.contains("set \"PID=4242\""));
+        assert!(copy.contains("tasklist /FI \"PID eq %PID%\""));
+        assert!(copy.contains("copy /y \"%NEW%\" \"%EXE%\""));
+        assert!(copy.contains("start \"\" \"%EXE%\""));
+        assert!(copy.contains("del \"%~f0\""));
+        assert!(!copy.contains("/S /D="));
+        // setup 安装变体：静默运行 setup 并 /D 到 exe 所在目录（不带引号、置于行尾）
+        let setup = Path::new("C:\\Users\\x\\update\\setup.exe");
+        let inst = build_updater_script(exe, setup, 99, true);
+        assert!(inst.contains("set \"PID=99\""));
+        assert!(inst.contains("\"%NEW%\" /S /D=C:\\Users\\x\\AppData\\Local\\Programs\\mihome-gpui"));
+        assert!(inst.contains("del \"%NEW%\""));
+        assert!(inst.contains("start \"\" \"%EXE%\""));
+        assert!(!inst.contains("copy /y \"%NEW%\" \"%EXE%\""));
+    }
+
+    #[test]
+    fn parse_release_prefers_setup_installer_over_plain_exe() {
+        let v = json!({
+            "tag_name": "v0.6.0",
+            "assets": [
+                {"name": "mihome-gpui.exe", "browser_download_url": "https://x/plain.exe", "size": 35000000},
+                {"name": "mihome-gpui-setup-0.6.0.exe", "browser_download_url": "https://x/setup.exe", "size": 17000000}
+            ]
+        });
+        let r = parse_release(&v).unwrap();
+        assert_eq!(r.asset_name, "mihome-gpui-setup-0.6.0.exe");
+        assert!(r.is_installer);
+        assert!(!r.is_zip);
     }
 
     /// 起一个只回一次固定 HTTP 响应的本地 mock，返回 base（http://127.0.0.1:port）。
