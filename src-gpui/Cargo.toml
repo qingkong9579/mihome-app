@@ -1,6 +1,6 @@
 [package]
 name = "mihome-gpui"
-version = "0.4.0"
+version = "0.5.0"
 description = "米家设备 · 原生仪器台（Rust + GPUI Kit）"
 edition = "2021"
 publish = false
@@ -18,6 +18,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"
 base64 = "0.22"
 serde_json = "1"
 raw-window-handle = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
 
 [build-dependencies]
 # 把 icons/icon.ico 嵌进 Windows exe：任务栏 / Alt+Tab 显示应用图标，而不是默认的通用图标。

@@ -4704,16 +4704,18 @@ dependencies = [
 
 [[package]]
 name = "mihome-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
  "btleplug",
  "ccm",
+ "flate2",
  "futures",
  "hmac 0.12.1",
  "md-5 0.10.6",
  "rand 0.8.8",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -4726,12 +4728,13 @@ dependencies = [
 
 [[package]]
 name = "mihome-gpui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "gpui-kit",
  "mihome-app",
  "raw-window-handle",
+ "reqwest",
  "serde_json",
  "tauri-winres",
  "tokio",

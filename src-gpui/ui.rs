@@ -5,6 +5,7 @@
 //! - 1440×900 为完整版；窗口变窄/变矮（如 1000×680）时进入紧凑布局
 
 use std::path::PathBuf;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -27,6 +28,26 @@ pub(crate) struct InstrumentApp {
     pub(crate) user_input: Entity<InputState>,
     pub(crate) pwd_input: Entity<InputState>,
     pub(crate) code_input: Entity<InputState>,
+    /// 设置页「AI 自适应」的三个输入框：接口地址 / 模型名 / API Key（Key 只写不读，落盘走 DPAPI）。
+    pub(crate) ai_url_input: Entity<InputState>,
+    pub(crate) ai_model_input: Entity<InputState>,
+    pub(crate) ai_key_input: Entity<InputState>,
+    /// 可选的插件附加 key（官方插件接口不需要它，通常留空；仅为兼容 / 排查保留）。
+    pub(crate) plugin_key_input: Entity<InputState>,
+    /// 类型预设 / 可用模型列表共用的筛选输入框：输入文字实时筛选。
+    pub(crate) preset_search_input: Entity<InputState>,
+    /// 服务商类型预设下拉（只填接口类型，不填模型）。
+    pub(crate) ai_presets_open: bool,
+    /// 「获取可用模型」按钮点开后显示的模型列表（来自当前接口的 GET /models）。
+    pub(crate) available_models_open: bool,
+    pub(crate) available_models: Vec<model::RemoteModel>,
+    pub(crate) available_models_loading: bool,
+    pub(crate) available_models_error: Option<String>,
+    /// 「获取可用模型」按钮行的窗口坐标 (left, top, right, bottom)，全 0 表示尚未测量。
+    /// 下拉列表据此渲染为根级浮层，脱离设置页滚动容器，滚轮只翻列表、不再带动整段。
+    pub(crate) ai_model_anchor: Rc<Cell<(f32, f32, f32, f32)>>,
+    /// 类型预设按钮行的窗口坐标，用途同上。
+    pub(crate) ai_preset_anchor: Rc<Cell<(f32, f32, f32, f32)>>,
     _subs: Vec<Subscription>,
 }
 
@@ -50,14 +71,21 @@ impl InstrumentApp {
     ) -> charts::HoverBind {
         let entity = cx.entity().downgrade();
         let cb: charts::HoverCb = Rc::new(move |idx, cx: &mut App| {
-            let _ = entity.update(cx, |this, cx| {
-                let next = idx.and_then(|index| {
-                    (index < n).then_some(model::ChartHover { key, index })
+            // 悬停回调在鼠标移动事件派发（已持有 App 可变借用）时被调用；这里若直接
+            // entity.update + notify 会同步触发重绘 / 执行器泵动，令后台轮询任务的
+            // this.update 撞上同一借用而 panic（RefCell already borrowed）。
+            // 用 cx.defer 把状态写入推迟到安全点执行，彻底消除重入。
+            let entity = entity.clone();
+            cx.defer(move |cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    let next = idx.and_then(|index| {
+                        (index < n).then_some(model::ChartHover { key, index })
+                    });
+                    if this.state.chart_hover != next {
+                        this.state.chart_hover = next;
+                        cx.notify();
+                    }
                 });
-                if this.state.chart_hover != next {
-                    this.state.chart_hover = next;
-                    cx.notify();
-                }
             });
         });
         let active = self
@@ -91,6 +119,39 @@ impl InstrumentApp {
         let code_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("短信 / 邮箱验证码")
         });
+        let ai_base = state.settings.ai_base_url.clone();
+        let ai_model = state.settings.ai_model.clone();
+        let ai_key_saved = state.settings.ai_key_saved;
+        let ai_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://api.deepseek.com/v1")
+                .default_value(ai_base)
+        });
+        let ai_model_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("deepseek-chat / qwen2.5 / gpt-4o-mini")
+                .default_value(ai_model)
+        });
+        let ai_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(if ai_key_saved {
+                    "已保存（留空保持不变）"
+                } else {
+                    "sk-…（本地 Ollama 可留空）"
+                })
+        });
+        let plugin_access = state.settings.plugin_access_key.clone();
+        let plugin_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("可选：通常留空，官方插件无需填写")
+                .default_value(plugin_access)
+        });
+        let preset_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入文字筛选：类型预设 / 可用模型…")
+        });
         // 登录表单回车提交：账号 / 密码框触发当前步骤的登录，验证码框提交验证码。
         let subs = vec![
             cx.subscribe_in(&user_input, window, |this, _, ev: &InputEvent, _window, cx| {
@@ -106,6 +167,38 @@ impl InstrumentApp {
             cx.subscribe_in(&code_input, window, |this, _, ev: &InputEvent, _window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.enter_pressed(cx, true);
+                }
+            }),
+            // 设置页 AI 配置：回车或失焦即保存（接口 / 模型写 settings.json，Key 走 DPAPI 文件）。
+            cx.subscribe_in(&ai_url_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.save_ai_settings(cx, window);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&ai_model_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.save_ai_settings(cx, window);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&ai_key_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.save_ai_settings(cx, window);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&plugin_key_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.save_ai_settings(cx, window);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&preset_search_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.apply_first_ai_preset(window, cx);
+                } else {
+                    cx.notify();
                 }
             }),
         ];
@@ -176,6 +269,18 @@ impl InstrumentApp {
             user_input,
             pwd_input,
             code_input,
+            ai_url_input,
+            ai_model_input,
+            ai_key_input,
+            plugin_key_input,
+            preset_search_input,
+            ai_presets_open: false,
+            available_models_open: false,
+            available_models: Vec::new(),
+            available_models_loading: false,
+            available_models_error: None,
+            ai_model_anchor: Rc::new(Cell::new((0., 0., 0., 0.))),
+            ai_preset_anchor: Rc::new(Cell::new((0., 0., 0., 0.))),
             _subs: subs,
         }
     }
@@ -338,6 +443,11 @@ impl InstrumentApp {
                 }
                 self.state.sync = model::hms_now();
                 self.state.loading = false;
+                // 设备列表就绪后，若当前选中的是通用设备（Role::Other），自动加载规格 / 适配档 / 读数。
+                if self.state.snapshot.live {
+                    self.load_selected_generic();
+                    self.ensure_camera_selected();
+                }
             }
             BackendEvent::Station {
                 data,
@@ -425,6 +535,12 @@ impl InstrumentApp {
             BackendEvent::Notice(msg) => {
                 self.state.toast = Some(msg);
             }
+            BackendEvent::IssueReady { url, zip, note } => {
+                self.state.generic.issue_url = Some(url);
+                self.state.generic.issue_zip = zip;
+                self.state.generic.issue_note = Some(note.clone());
+                self.state.toast = Some(note);
+            }
             BackendEvent::ScreenWritten => {
                 // 写入 + 回读流程结束：无论成败控件都恢复可用；失败时 Station 事件带回的是设备真实值。
                 self.state.screen_busy = false;
@@ -434,6 +550,177 @@ impl InstrumentApp {
             }
             BackendEvent::PlugWriteDone => {
                 self.state.plug_busy = false;
+            }
+            BackendEvent::GenericProfile { did, profile, error } => {
+                if self.state.generic.did == did {
+                    self.state.generic.loading = false;
+                    match profile {
+                        Some(p) => {
+                            self.state.generic.profile = Some(p);
+                            self.state.generic.spec_error = None;
+                        }
+                        None => {
+                            self.state.generic.profile = None;
+                            self.state.generic.spec_error = error
+                                .or_else(|| Some("该设备暂时无法生成通用页".into()));
+                        }
+                    }
+                }
+            }
+            BackendEvent::GenericValues { did, values, error } => {
+                if self.state.generic.did == did {
+                    self.state.generic.values = values;
+                    self.state.generic.values_error = error;
+                    self.state.generic.values_loaded = true;
+                    self.state.sync = model::hms_now();
+                }
+            }
+            BackendEvent::GenericAdaptStart { did } => {
+                if self.state.generic.did == did {
+                    self.state.generic.generating = true;
+                    self.state.generic.adapt_error = None;
+                }
+            }
+            BackendEvent::GenericAdapt { did, profile, error } => {
+                if self.state.generic.did == did {
+                    self.state.generic.generating = false;
+                    match profile {
+                        Some(p) => {
+                            self.state.generic.profile = Some(p);
+                            self.state.generic.adapt_error = None;
+                            self.state.generic.spec_error = None;
+                            self.state.generic.loading = false;
+                        }
+                        None => {
+                            self.state.generic.adapt_error =
+                                error.or_else(|| Some("AI 适配失败（原因未知）".into()));
+                        }
+                    }
+                }
+            }
+            BackendEvent::GenericWriteDone => {
+                self.state.generic.write_busy = false;
+            }
+            BackendEvent::CameraStatus {
+                did,
+                starting,
+                running,
+                error,
+                web_url,
+            } => {
+                if did.is_empty() || self.state.camera.did == did {
+                    self.state.camera.starting = starting;
+                    self.state.camera.running = running;
+                    self.state.camera.web_url = web_url;
+                    match error {
+                        Some(e) => {
+                            self.state.camera.error = Some(e);
+                            self.state.camera.warn = None;
+                        }
+                        None => {
+                            self.state.camera.error = None;
+                        }
+                    }
+                    if running {
+                        self.state.camera.warn = None;
+                    }
+                    // 主动停止（无错误、非启动 / 运行中）：清空画面与运行态，保留设备信息。
+                    if !starting && !running && self.state.camera.error.is_none() {
+                        self.state.camera.reset_runtime();
+                    }
+                }
+            }
+            BackendEvent::CameraFrame {
+                did,
+                path,
+                seq,
+                at_ms,
+            } => {
+                if self.state.camera.did == did && self.state.camera.running {
+                    self.state.camera.frame_path = Some(path);
+                    self.state.camera.frame_seq = seq;
+                    self.state.camera.frame_at = Some(at_ms);
+                    self.state.camera.warn = None;
+                }
+            }
+            BackendEvent::CameraWarn { did, warn } => {
+                if self.state.camera.did == did {
+                    self.state.camera.warn = warn;
+                }
+            }
+            BackendEvent::DeviceImage { did, path, error } => {
+                // 官方设备图片失败时界面回退到角色图标；不打断设备页。
+                let _ = error;
+                for dev in &mut self.state.snapshot.devices {
+                    if dev.did == did {
+                        dev.image_path = path.clone();
+                    }
+                }
+                if self.state.generic.did == did {
+                    self.state.generic.image_path = path.clone();
+                }
+                if self.state.camera.did == did {
+                    self.state.camera.image_path = path;
+                }
+            }
+            BackendEvent::OfficialPlugin { did, digest, error } => {
+                if self.state.generic.did == did {
+                    self.state.generic.plugin_loading = false;
+                    match digest {
+                        Some(d) => {
+                            self.state.generic.plugin = Some(d);
+                            self.state.generic.plugin_error = None;
+                        }
+                        None => {
+                            self.state.generic.plugin_error =
+                                error.or_else(|| Some("官方插件获取失败".into()));
+                        }
+                    }
+                }
+            }
+            BackendEvent::AvailableModels { models, error } => {
+                self.available_models_loading = false;
+                match error {
+                    Some(e) => {
+                        self.available_models_error = Some(e);
+                        if !models.is_empty() {
+                            self.available_models = models;
+                        }
+                    }
+                    None => {
+                        self.available_models = models;
+                        self.available_models_error = None;
+                    }
+                }
+            }
+            BackendEvent::Update(info) => {
+                // 更新状态：仅在关键跃迁时提示，避免下载进度刷屏。
+                let changed_phase = info.phase != self.state.update.phase;
+                self.state.update = info.clone();
+                if changed_phase {
+                    match info.phase {
+                        mihome_app::update::UpdatePhase::UpToDate => {
+                            self.state.toast =
+                                Some(format!("已是最新版本（{}）", info.current));
+                        }
+                        mihome_app::update::UpdatePhase::Available => {
+                            self.state.toast = Some(format!(
+                                "发现新版本 {}（当前 {}），可在设置页下载更新",
+                                info.latest.clone().unwrap_or_default(),
+                                info.current
+                            ));
+                        }
+                        mihome_app::update::UpdatePhase::Ready => {
+                            self.state.toast = Some("新版本已下载，正在重启以完成更新…".into());
+                        }
+                        mihome_app::update::UpdatePhase::Failed => {
+                            if let Some(e) = &info.error {
+                                self.state.toast = Some(format!("更新检查 / 下载失败：{e}"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             BackendEvent::SessionPolicyApplied { message } => {
                 self.refresh_session_file();
@@ -447,6 +734,33 @@ impl InstrumentApp {
     }
 
     // ───────────────────────── 动作 ─────────────────────────
+
+    /// 手动检查 GitHub Releases 新版本。
+    pub(crate) fn check_update(&mut self, cx: &mut Context<Self>) {
+        self.state.update.phase = mihome_app::update::UpdatePhase::Checking;
+        self.state.update.error = None;
+        self.backend.send(Cmd::CheckUpdate);
+        cx.notify();
+    }
+
+    /// 下载并安装当前发现的新版本（下载完成后由更新器替换 exe 并重启）。
+    pub(crate) fn download_update(&mut self, cx: &mut Context<Self>) {
+        let info = self.state.update.clone();
+        let (Some(url), Some(version)) = (info.url.clone(), info.latest.clone()) else {
+            return;
+        };
+        self.backend.send(Cmd::DownloadUpdate {
+            url,
+            version,
+            asset_name: info.asset_name.clone().unwrap_or_else(|| "mihome-gpui.exe".into()),
+            is_zip: info.is_zip,
+        });
+        self.state.update.phase = mihome_app::update::UpdatePhase::Downloading;
+        self.state.update.downloaded = 0;
+        self.state.update.total = info.size;
+        self.state.update.error = None;
+        cx.notify();
+    }
 
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.state.page == Page::Login {
@@ -466,6 +780,131 @@ impl InstrumentApp {
             self.state.toast = Some("演示视图不会请求云端，快照保持不变".into());
         }
         cx.notify();
+    }
+
+    /// 当前选中的设备若是通用设备（Role::Other）且为真实会话，则请求加载规格 / 适配档 / 读数。
+    /// 演示模式不访问网络，保持通用页的空态说明。
+    pub(crate) fn load_selected_generic(&mut self) {
+        if !self.state.snapshot.live {
+            return;
+        }
+        let Some(d) = self.state.snapshot.devices.get(self.state.selected_device).cloned() else {
+            return;
+        };
+        if d.role() != Role::Other {
+            return;
+        }
+        self.state.generic.begin_load(&d.did, &d.model, &d.name, &d.firmware);
+        self.backend.send(Cmd::LoadGenericDevice {
+            did: d.did,
+            model: d.model,
+            name: d.name,
+            firmware: d.firmware,
+            pd_id: d.pd_id,
+            icon_url: d.icon_url,
+            subclass_id: d.subclass_id,
+        });
+    }
+
+    /// 进入设备页 / 切换选中设备时确保通用设备已开始加载：
+    /// 同一台设备已有适配档或正在加载时不重复请求；换了设备或上次失败才发命令。
+    pub(crate) fn ensure_selected_generic(&mut self) {
+        if !self.state.snapshot.live {
+            return;
+        }
+        let Some(d) = self.state.snapshot.devices.get(self.state.selected_device) else {
+            return;
+        };
+        if d.role() != Role::Other {
+            return;
+        }
+        let g = &self.state.generic;
+        if g.did == d.did && (g.profile.is_some() || g.loading) {
+            return;
+        }
+        self.load_selected_generic();
+    }
+
+    /// 当前选中的若是摄像头（Role::Camera），把设备元信息同步到摄像头面板状态（不自动开始取流）。
+    pub(crate) fn ensure_camera_selected(&mut self) {
+        let Some(d) = self.state.snapshot.devices.get(self.state.selected_device).cloned() else {
+            return;
+        };
+        if d.role() == Role::Camera {
+            self.state
+                .camera
+                .select(&d.did, &d.model, &d.name, &d.local_ip);
+        }
+    }
+
+    /// 开始当前选中摄像头的预览：走本机 go2rtc 画面源（真实会话、设备在线、已登录）。
+    pub(crate) fn start_camera_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.state.snapshot.live {
+            self.state.toast = Some("演示模式不启动画面源；这里只展示摄像头面板示例".into());
+            cx.notify();
+            return;
+        }
+        let Some(d) = self.state.snapshot.devices.get(self.state.selected_device).cloned() else {
+            return;
+        };
+        if d.role() != Role::Camera {
+            return;
+        }
+        if self.state.camera.is_active() {
+            return;
+        }
+        if !d.online {
+            self.state.toast = Some("设备显示为离线，无法开始摄像头预览".into());
+            cx.notify();
+            return;
+        }
+        self.state.camera.begin_start();
+        let devices = self
+            .state
+            .snapshot
+            .devices
+            .iter()
+            .map(|d| mihome_app::camera::CameraDevice {
+                did: d.did.clone(),
+                model: d.model.clone(),
+                local_ip: d.local_ip.clone(),
+            })
+            .collect();
+        let pd_id = d.pd_id.clone();
+        let icon_url = d.icon_url.clone();
+        let subclass_id = d.subclass_id.clone();
+        self.backend.send(Cmd::CameraStart {
+            did: d.did,
+            pd_id,
+            icon_url,
+            subclass_id,
+            devices,
+        });
+        cx.notify();
+    }
+
+    /// 停止摄像头预览并清空界面运行态（后台同时结束 go2rtc、删除含令牌的临时配置）。
+    pub(crate) fn stop_camera_preview(&mut self) {
+        if self.state.camera.is_active() {
+            self.backend.send(Cmd::CameraStop);
+        }
+        self.state.camera.reset_runtime();
+    }
+
+    /// 用默认浏览器打开 go2rtc 自带的网页播放器（实时画面 / 声音由 go2rtc 提供）。
+    /// 只允许打开本机回环地址，避免把任意 URL 交给系统默认程序。
+    pub(crate) fn open_camera_in_browser(&mut self) {
+        let Some(url) = self.state.camera.web_url.clone() else {
+            self.state.toast = Some("先开始预览，画面源就绪后才能打开实时画面".into());
+            return;
+        };
+        if !url.starts_with("http://127.0.0.1:") {
+            self.state.toast = Some("已拒绝打开非本机地址".into());
+            return;
+        }
+        // 交给后台线程打开（ShellExecute 不在 UI 主线程跑，避免 c0000409 崩溃 / 卡死）。
+        self.state.toast = Some("正在用默认浏览器打开本机画面源…".into());
+        self.backend.send(backend::Cmd::OpenUrlInBrowser { url });
     }
 
     /// 立即触发一次电量轮询（顶栏「自动刷新」徽标点击）；不弹 toast，也不重拉健康/BLE。
@@ -744,6 +1183,21 @@ impl InstrumentApp {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.state.tab_clicked(i, label);
+                        // 离开设备页时停止摄像头预览，释放摄像机的唯一 P2P 会话。
+                        if this.state.page != Page::Devices {
+                            this.stop_camera_preview();
+                        }
+                        this.ensure_selected_generic();
+                        this.ensure_camera_selected();
+                        // 进入设置页时按设置自动检查一次更新（本次运行只查一次）。
+                        if this.state.page == Page::Settings
+                            && this.state.settings.auto_update
+                            && !this.state.update_checked_once
+                        {
+                            this.state.update_checked_once = true;
+                            this.state.update.phase = mihome_app::update::UpdatePhase::Checking;
+                            this.backend.send(Cmd::CheckUpdate);
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -1539,7 +1993,10 @@ impl InstrumentApp {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         if this.state.selected_device != idx {
+                            this.stop_camera_preview();
                             this.state.selected_device = idx;
+                            this.ensure_selected_generic();
+                            this.ensure_camera_selected();
                             cx.notify();
                         }
                     }))
@@ -1737,7 +2194,7 @@ impl InstrumentApp {
                 };
                 (meta, v, u)
             }
-            Role::Other => (d.place(), "—".into(), String::new()),
+            Role::Camera | Role::Other => (d.place(), "—".into(), String::new()),
         }
     }
 
@@ -2785,6 +3242,7 @@ impl InstrumentApp {
                         action_button("focus-open-page", page_label, false).on_click(
                             cx.listener(move |this, _: &ClickEvent, _window, cx| {
                                 this.state.go(page);
+                                this.ensure_selected_generic();
                                 cx.notify();
                             }),
                         ),
@@ -4870,6 +5328,12 @@ impl Render for InstrumentApp {
             .then(|| self.screen_settings_overlay(cx, compact));
         let logout_overlay = (self.state.logout_confirm && self.state.page == Page::Settings)
             .then(|| self.logout_overlay(cx, compact));
+        // AI 设置页的下拉列表：作为根级浮层渲染，脱离设置右列滚动容器，
+        // 滚轮只翻列表本身，不再「跟随整段一起翻动」。
+        let ai_dropdown = (self.state.page == Page::Settings
+            && (self.available_models_open || self.ai_presets_open))
+            .then(|| self.ai_dropdown_overlay(vp, compact, cx))
+            .flatten();
 
         root.child(self.titlebar(false, cx))
             .child(self.navbar(cx))
@@ -4877,6 +5341,7 @@ impl Render for InstrumentApp {
             .child(self.statusbar(compact))
             .when_some(overlay, |this, el| this.child(el))
             .when_some(logout_overlay, |this, el| this.child(el))
+            .when_some(ai_dropdown, |this, el| this.child(el))
             .when_some(toast, |this, msg| this.child(toast_bubble(msg, toast_bottom)))
     }
 }
@@ -5035,6 +5500,7 @@ fn role_asset(role: Role) -> (PathBuf, bool) {
         Role::Plug => (asset("plug.png"), true),
         Role::Band => (asset("band-face.webp"), false),
         Role::Charger => (asset("charger-ultra.png"), true),
+        Role::Camera => (asset("camera.png"), true),
         Role::Other => (asset("mi-logo.png"), true),
     }
 }
@@ -5045,6 +5511,7 @@ fn role_tone(role: Role) -> Rgba {
         Role::Plug => am(),
         Role::Band => rose(),
         Role::Charger => okg(),
+        Role::Camera => orange(),
         Role::Other => ink3(),
     }
 }
@@ -5231,6 +5698,7 @@ fn role_name(role: Role) -> &'static str {
         Role::Plug => "计量插座",
         Role::Band => "手环",
         Role::Charger => "充电器",
+        Role::Camera => "摄像头",
         Role::Other => "其他设备",
     }
 }
@@ -5239,6 +5707,7 @@ fn role_page(role: Role) -> Page {
     match role {
         Role::Station | Role::Plug | Role::Charger => Page::Energy,
         Role::Band => Page::Health,
+        Role::Camera => Page::Devices,
         Role::Other => Page::Devices,
     }
 }

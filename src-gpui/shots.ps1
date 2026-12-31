@@ -125,4 +125,110 @@ try {
   Remove-Item Env:MIHOME_DATA_DIR, Env:MIHOME_GPUI_NO_MICA, Env:GPUI_KIT_DRIVER, Env:GPUI_KIT_DRIVER_SIZE -ErrorAction SilentlyContinue
   if (Test-Path $log) { Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue }
 }
+
+# ── 第二轮：预置 ai_enabled=true 的独立演示数据，生成通用设备页 / AI 面板截图 ──
+# 只写 target 下的演示数据目录，不接触真实设置、会话或 ai_key.bin。
+$aiData = Join-Path $root "target\demo-data-ai"
+if (Test-Path $aiData) { Remove-Item -LiteralPath $aiData -Recurse -Force -ErrorAction SilentlyContinue }
+New-Item -ItemType Directory -Path $aiData -Force | Out-Null
+@{ ai_enabled = $true; ai_base_url = "http://localhost:11434/v1"; ai_model = "qwen2.5:7b" } |
+  ConvertTo-Json | Set-Content -LiteralPath (Join-Path $aiData "settings.json") -Encoding utf8
+$env:MIHOME_DATA_DIR = $aiData
+$env:MIHOME_GPUI_NO_MICA = "1"
+$env:GPUI_KIT_DRIVER = "stdin"
+$env:GPUI_KIT_DRIVER_SIZE = "1440x900"
+
+$aiLines = @(
+  "windows",
+  "wait 2500",
+  "click 1146 223",
+  "wait 3800",
+  "click 101 67",
+  "wait 900",
+  "click 250 486",
+  "wait 900",
+  "screenshot $shots/devices-generic.png",
+  "click 268 67",
+  "wait 900",
+  "screenshot $shots/settings-ai.png",
+  "click 1368 283",
+  "wait 700",
+  "type magpie",
+  "wait 700",
+  "screenshot $shots/settings-ai-presets.png",
+  "click 1200 405",
+  "wait 800",
+  "click 1355 365",
+  "wait 1500",
+  "type deepseek",
+  "wait 800",
+  "screenshot $shots/settings-ai-models.png",
+  "click 1388 408",
+  "wait 500",
+  "resize 1000 680",
+  "wait 900",
+  "click 101 67",
+  "wait 700",
+  "click 200 468",
+  "wait 900",
+  "screenshot $shots/compact-devices-generic.png",
+  "quit"
+)
+
+$aiLog = Join-Path $PSScriptRoot "driver-ai.log"
+try {
+  $aiLines | & $exe *> $aiLog
+  $code = $LASTEXITCODE
+  $text = Get-Content -LiteralPath $aiLog -Raw -ErrorAction SilentlyContinue
+  $bad = ($text -split "`n") | Where-Object { $_ -match '"ok":false' }
+  $shotsDone = ($text -split "`n") | Where-Object { $_ -match '"path":' }
+  Write-Output ("driver(ai) exit=$code screenshots=$($shotsDone.Count) errors=$($bad.Count)")
+  if ($code -ne 0) { throw "driver(ai) exited with $code" }
+  if ($bad) { $bad | Write-Output; throw "driver(ai) reported errors" }
+  if ($shotsDone.Count -lt $aiLines.Where({ $_ -like "screenshot *" }).Count) { throw "not all ai screenshots were written" }
+} finally {
+  Remove-Item Env:MIHOME_DATA_DIR, Env:MIHOME_GPUI_NO_MICA, Env:GPUI_KIT_DRIVER, Env:GPUI_KIT_DRIVER_SIZE -ErrorAction SilentlyContinue
+  if (Test-Path $aiLog) { Remove-Item -LiteralPath $aiLog -Force -ErrorAction SilentlyContinue }
+}
+
+# ── 第三轮：摄像头演示面板（真实取流不参与截图；演示模式只展示占位与操作入口） ──
+$camData = Join-Path $root "target\demo-data-cam"
+if (Test-Path $camData) { Remove-Item -LiteralPath $camData -Recurse -Force -ErrorAction SilentlyContinue }
+New-Item -ItemType Directory -Path $camData -Force | Out-Null
+$env:MIHOME_DATA_DIR = $camData
+$env:MIHOME_GPUI_NO_MICA = "1"
+$env:GPUI_KIT_DRIVER = "stdin"
+$env:GPUI_KIT_DRIVER_SIZE = "1440x900"
+
+$camLines = @(
+  "windows",
+  "wait 2500",
+  "click 1146 223",
+  "wait 3800",
+  "click 101 67",
+  "wait 900",
+  "click 250 560",
+  "wait 900",
+  "screenshot $shots/camera-demo.png",
+  "resize 1000 680",
+  "wait 900",
+  "screenshot $shots/camera-demo-compact.png",
+  "quit"
+)
+
+$camLog = Join-Path $PSScriptRoot "driver-cam.log"
+try {
+  $camLines | & $exe *> $camLog
+  $code = $LASTEXITCODE
+  $text = Get-Content -LiteralPath $camLog -Raw -ErrorAction SilentlyContinue
+  $bad = ($text -split "`n") | Where-Object { $_ -match '"ok":false' }
+  $shotsDone = ($text -split "`n") | Where-Object { $_ -match '"path":' }
+  Write-Output ("driver(cam) exit=$code screenshots=$($shotsDone.Count) errors=$($bad.Count)")
+  if ($code -ne 0) { throw "driver(cam) exited with $code" }
+  if ($bad) { $bad | Write-Output; throw "driver(cam) reported errors" }
+  if ($shotsDone.Count -lt $camLines.Where({ $_ -like "screenshot *" }).Count) { throw "not all camera screenshots were written" }
+} finally {
+  Remove-Item Env:MIHOME_DATA_DIR, Env:MIHOME_GPUI_NO_MICA, Env:GPUI_KIT_DRIVER, Env:GPUI_KIT_DRIVER_SIZE -ErrorAction SilentlyContinue
+  if (Test-Path $camLog) { Remove-Item -LiteralPath $camLog -Force -ErrorAction SilentlyContinue }
+}
 Write-Output "done"

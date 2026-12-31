@@ -34,6 +34,17 @@ pub struct Settings {
     /// 电量监控（充电站 + 插座功率）自动刷新间隔（秒）；0 = 关闭。
     /// 可选值：0 / 3 / 5 / 10 / 30；非法值在 `sanitize()` 中归一为 5。
     pub power_refresh_secs: u32,
+    /// 通用设备页：是否启用 AI 生成适配界面（OpenAI 兼容端点，Key 单独 DPAPI 加密存 ai_key.bin）。
+    pub ai_enabled: bool,
+    /// OpenAI 兼容的 Chat Completions 基础地址，例如 https://api.deepseek.com/v1 或 http://localhost:11434/v1。
+    pub ai_base_url: String,
+    /// 模型名，例如 deepseek-chat / gpt-4o-mini / qwen2.5。
+    pub ai_model: String,
+    /// 米家 App 内置的公共 accessKey（用于动态查询 / 下载官方插件包；也可用环境变量 MIHOME_PLUGIN_ACCESS_KEY）。
+    /// 不是小米账号密码或会话令牌，不硬编码在仓库里。
+    pub plugin_access_key: String,
+    /// 启动 / 进入设置页时自动检查 GitHub Releases 新版本（只访问 api.github.com，不上传任何本机数据）。
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -52,6 +63,11 @@ impl Default for Settings {
             console_enabled: false,
             console_port: 8648,
             power_refresh_secs: 5,
+            ai_enabled: false,
+            ai_base_url: "https://api.deepseek.com/v1".into(),
+            ai_model: "deepseek-chat".into(),
+            plugin_access_key: String::new(),
+            auto_update: true,
         }
     }
 }
@@ -94,5 +110,56 @@ impl Settings {
         if !matches!(self.power_refresh_secs, 0 | 3 | 5 | 10 | 30) {
             self.power_refresh_secs = 5;
         }
+        // AI 配置：只做长度与空值归一，不校验端点可达性（离线 / 本地 Ollama 也要能保存）。
+        let base: String = self.ai_base_url.trim().chars().take(512).collect();
+        let base = base.trim_end_matches('/').to_string();
+        self.ai_base_url = if base.is_empty() {
+            "https://api.deepseek.com/v1".into()
+        } else {
+            base
+        };
+        let model: String = self.ai_model.trim().chars().take(128).collect();
+        self.ai_model = if model.is_empty() {
+            "deepseek-chat".into()
+        } else {
+            model
+        };
+        self.plugin_access_key = self.plugin_access_key.trim().chars().take(256).collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_settings_defaults_and_sanitize() {
+        let d = Settings::default();
+        assert!(!d.ai_enabled);
+        assert_eq!(d.ai_base_url, "https://api.deepseek.com/v1");
+        assert_eq!(d.ai_model, "deepseek-chat");
+
+        let mut s = Settings::default();
+        s.ai_base_url = "  http://localhost:11434/v1///  ".into();
+        s.ai_model = "  qwen2.5  ".into();
+        s.sanitize();
+        assert_eq!(s.ai_base_url, "http://localhost:11434/v1");
+        assert_eq!(s.ai_model, "qwen2.5");
+
+        s.ai_base_url = "   ".into();
+        s.ai_model = "".into();
+        s.sanitize();
+        assert_eq!(s.ai_base_url, "https://api.deepseek.com/v1");
+        assert_eq!(s.ai_model, "deepseek-chat");
+    }
+
+    #[test]
+    fn old_settings_json_without_ai_fields_uses_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"mica":false,"power_refresh_secs":10}"#).unwrap();
+        assert!(s.mica == false);
+        assert_eq!(s.power_refresh_secs, 10);
+        assert!(!s.ai_enabled);
+        assert_eq!(s.ai_base_url, "https://api.deepseek.com/v1");
+        assert_eq!(s.ai_model, "deepseek-chat");
     }
 }

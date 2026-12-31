@@ -2,21 +2,26 @@
 //! 接到 GPUI。后台线程持有 `Arc<mihome_app::App>` 和一个 tokio runtime；
 //! UI 线程通过命令通道发请求、轮询事件队列，不阻塞渲染。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use base64::Engine as _;
-use mihome_app::{auth, charger, health, station, store};
+use mihome_app::artwork::{self, ArtworkRequest};
+use mihome_app::camera;
+use mihome_app::plugin::{self, PluginDigest};
+use mihome_app::profile::{self, Control, Profile};
+use mihome_app::{ai, auth, charger, health, station, store};
+use mihome_app::update::{self, UpdateInfo, UpdatePhase};
 use serde_json::{json, Value};
 
 use crate::model::{
-    ChargerData, DeviceRecord, HealthData, PlugData, Role, Scene, ScreenSettings, SessionFileState,
-    SettingsView, StationData, StationPort,
+    ChargerData, DeviceRecord, HealthData, PlugData, RemoteModel, Role, Scene, ScreenSettings,
+    SessionFileState, SettingsView, StationData, StationPort,
 };
 
 pub type Events = Arc<Mutex<VecDeque<BackendEvent>>>;
@@ -80,14 +85,86 @@ pub enum BackendEvent {
         fetched_at: i64,
     },
     Notice(String),
+    /// 一键 Issue 后台线程完成后的结构化结果：预填链接 / 诊断包路径 / 状态说明，
+    /// 界面据此显示兜底卡片（即使系统拦截自动打开，用户也能复制链接 / 路径或点重试）。
+    IssueReady {
+        url: String,
+        zip: Option<String>,
+        note: String,
+    },
     /// 一次智慧屏属性写入流程结束（写入 + 回读）：界面恢复可操作；成败提示已由 `Notice` 给出。
     ScreenWritten,
     /// 一次端口开关 / 场景写入（含回读）流程结束：解除 `station_busy`。
     StationWriteDone,
     /// 一次插座写入（含回读）流程结束：解除 `plug_busy`。
     PlugWriteDone,
+    /// 通用设备：规格加载完成，适配档就绪（优先级：缓存档 → 规则基线）。
+    /// `profile` 为 None 时看 `error`（规格站不可达 / 非标准 MIoT / 没有任何可用属性）。
+    GenericProfile {
+        did: String,
+        profile: Option<Profile>,
+        error: Option<String>,
+    },
+    /// 通用设备：适配档涉及的属性当前值。只包含读取成功的属性；失败项不在 `values` 里（界面显示 —）。
+    GenericValues {
+        did: String,
+        values: BTreeMap<String, Value>,
+        error: Option<String>,
+    },
+    /// 通用设备：AI 适配开始。
+    GenericAdaptStart {
+        did: String,
+    },
+    /// 通用设备：AI 适配结束。成功时 `profile` 已校验、写缓存并替换当前档；
+    /// 失败时 `error` 给出原因，旧档仍然可用。
+    GenericAdapt {
+        did: String,
+        profile: Option<Profile>,
+        error: Option<String>,
+    },
+    /// 一次通用设备属性写入 + 回读流程结束：解除 `write_busy`。
+    GenericWriteDone,
+    /// 摄像头：画面源启动 / 停止 / 失败的状态变化。
+    CameraStatus {
+        did: String,
+        starting: bool,
+        running: bool,
+        error: Option<String>,
+        web_url: Option<String>,
+    },
+    /// 摄像头：一帧新的本机快照已落盘（a / b 两个文件交替写）。
+    CameraFrame {
+        did: String,
+        path: String,
+        seq: u64,
+        at_ms: i64,
+    },
+    /// 摄像头：轮询中的非致命提示；`None` 表示已恢复正常。
+    CameraWarn {
+        did: String,
+        warn: Option<String>,
+    },
+    /// 设备产品图（米家公开 CDN，按 pd_id）已缓存到本机。
+    DeviceImage {
+        did: String,
+        path: Option<String>,
+        error: Option<String>,
+    },
+    /// 官方 RN 插件包已下载、校验并提取出摘要；或获取失败。
+    OfficialPlugin {
+        did: String,
+        digest: Option<PluginDigest>,
+        error: Option<String>,
+    },
+    /// 已从当前接口地址的 OpenAI 兼容 `GET /models` 读取可用模型列表，或读取失败。
+    AvailableModels {
+        models: Vec<RemoteModel>,
+        error: Option<String>,
+    },
     /// 记住会话 / DPAPI 策略已应用到当前会话文件：界面刷新真实文件状态并提示。
     SessionPolicyApplied { message: String },
+    /// 自动更新状态更新（检查 / 发现新版本 / 下载进度 / 就绪 / 失败）。
+    Update(UpdateInfo),
     LoggedOut,
 }
 
@@ -100,6 +177,19 @@ pub enum SessionPolicyReason {
 #[derive(Debug, Clone)]
 pub enum Cmd {
     Boot,
+    /// 兜底卡片按钮：在后台工作线程执行 OS 调用（ShellExecute / explorer.exe），
+    /// 绝不在 UI 主线程跑——否则会像最初那样触发 c0000409 崩溃 / 界面卡死。
+    IssueOpenUrl { url: String },
+    IssueReveal { path: String },
+    IssueCopy { text: String },
+    /// 在后台线程用默认浏览器打开本机回环地址（go2rtc 播放器），不在 UI 主线程跑 ShellExecute。
+    OpenUrlInBrowser { url: String },
+    /// 一键 Issue 后台线程完成诊断包导出 / 打开浏览器 / 资源管理器后的结果。
+    IssueExportDone {
+        url: String,
+        zip: Option<String>,
+        note: String,
+    },
     QrStart,
     PwdLogin { user: String, password: String },
     SubmitCode { code: String },
@@ -115,8 +205,65 @@ pub enum Cmd {
     /// 写充电站的一个 MIoT 属性（智慧屏设置：屏幕亮度 / 熄屏 / 屏幕保护 / 主题 / 蜂鸣器等）。
     StationSetProp { siid: u32, piid: u32, value: Value },
     PlugSet { on: bool },
+    /// 打开通用设备：读规格 → 复用缓存档或生成规则基线 → 读属性值。
+    LoadGenericDevice {
+        did: String,
+        model: String,
+        name: String,
+        firmware: String,
+        pd_id: String,
+        icon_url: String,
+        subclass_id: String,
+    },
+    /// 写入当前通用设备的单个可写属性（成功 / 失败都会回读）。
+    GenericSetProp { siid: u32, piid: u32, value: Value },
+    /// 让 AI 为当前通用设备生成适配档（OpenAI 兼容端点，Key 取自 DPAPI 文件）。
+    GenerateGenericProfile,
+    /// 内部命令：后台 AI 线程完成一次生成后把结果交回 worker 线程处理。
+    GenericAdaptReady {
+        did: String,
+        outcome: Result<(Profile, u32), String>,
+    },
+    /// 摄像头：启动本机 go2rtc 画面源并开始快照预览。
+    CameraStart {
+        did: String,
+        pd_id: String,
+        icon_url: String,
+        subclass_id: String,
+        devices: Vec<camera::CameraDevice>,
+    },
+    /// 摄像头：停止预览并结束 go2rtc 子进程、删除含令牌的临时配置。
+    CameraStop,
+    /// 获取当前通用设备的官方 RN 插件包（仅缓存与提取摘要，不执行插件代码）。
+    FetchOfficialPlugin {
+        did: String,
+        model: String,
+    },
+    /// 内部命令：官方插件下载 / 解包线程完成。
+    OfficialPluginReady {
+        did: String,
+        outcome: Result<PluginDigest, String>,
+    },
+    /// 按当前接口地址 / API Key 读取 `{base_url}/models`（独立按钮「获取可用模型」触发）。
+    FetchAvailableModels {
+        base_url: String,
+        api_key: String,
+    },
+    /// 内部命令：可用模型列表后台读取完成。
+    AvailableModelsReady {
+        outcome: Result<Vec<RemoteModel>, String>,
+    },
     /// 把「记住登录会话 / DPAPI 加密」设置立即应用到当前会话文件。
     ApplySessionPolicy { remember: bool, reason: SessionPolicyReason },
+    /// 检查 GitHub Releases 是否有新版本（进入设置页自动触发，或点「检查更新」）。
+    CheckUpdate,
+    /// 下载最新版本的安装包并在完成后用更新器替换、重启（Windows）。
+    DownloadUpdate {
+        url: String,
+        version: String,
+        asset_name: String,
+        is_zip: bool,
+    },
     Logout,
 }
 
@@ -165,6 +312,246 @@ fn push(events: &Events, ev: BackendEvent) {
     }
 }
 
+// ───────────────────────── 摄像头：go2rtc 子进程托管 ─────────────────────────
+
+/// 一次摄像头预览对应的 go2rtc 子进程与临时文件。Drop / shutdown 时结束子进程并删除
+/// 含 passToken 的 go2rtc.yaml，不把凭证留在磁盘上。
+struct CameraRuntime {
+    child: std::process::Child,
+    stop_flag: Arc<AtomicBool>,
+    config_path: PathBuf,
+    pid_path: PathBuf,
+    #[allow(dead_code)]
+    stream_name: String,
+}
+
+impl CameraRuntime {
+    fn shutdown(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.config_path);
+        let _ = std::fs::remove_file(&self.pid_path);
+    }
+}
+
+impl Drop for CameraRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn camera_dir() -> PathBuf {
+    store::dir().join("camera")
+}
+
+/// 让系统分配一个仅监听 127.0.0.1 的空闲端口。
+fn free_local_port() -> Option<u16> {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+}
+
+/// 上次异常退出可能留下 go2rtc 占用摄像机的唯一 P2P 会话：按 pid 文件先收掉旧进程。
+fn kill_stale_go2rtc(pid_path: &PathBuf) {
+    if let Ok(raw) = std::fs::read_to_string(pid_path) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &pid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(pid_path);
+}
+
+fn push_camera_fail(events: &Events, did: &str, msg: String) {
+    push(
+        events,
+        BackendEvent::CameraStatus {
+            did: did.to_string(),
+            starting: false,
+            running: false,
+            error: Some(msg),
+            web_url: None,
+        },
+    );
+}
+
+/// 可选的插件附加 accessKey：官方接口不需要它；仅当用户主动设置环境变量或设置页时透传。
+fn plugin_access_key() -> Option<String> {
+    if let Ok(v) = std::env::var("MIHOME_PLUGIN_ACCESS_KEY") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    let s = mihome_app::settings::Settings::load().plugin_access_key;
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// 后台解析米家官方设备图片并缓存到 `cache/artwork/`，完成后直接推送 `DeviceImage` 事件。
+///
+/// 来源顺序：设备列表封面（devPicInfo.logo / icon…）→ 内置换图标目录（subclass_id）→
+/// 产品配置 icon_real → pd_id 公开产品图 CDN；已缓存来源直接命中磁盘，不重复下载。
+fn spawn_device_image_fetch(app: Arc<mihome_app::App>, req: ArtworkRequest, events: Events) {
+    let did = req.did.clone();
+    let did_for_err = did.clone();
+    let events_for_err = events.clone();
+    let spawned = thread::Builder::new()
+        .name("mihome-device-artwork".into())
+        .spawn(move || {
+            let outcome: Result<PathBuf, String> =
+                match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt2) => rt2.block_on(artwork::resolve_official_artwork(&app, &req)),
+                    Err(e) => Err(format!("图片解析运行时初始化失败：{e}")),
+                };
+            let (path, error) = match outcome {
+                Ok(p) if p.is_file() => (Some(p.to_string_lossy().into_owned()), None),
+                Ok(_) => (None, Some("官方图片缓存文件不存在".into())),
+                Err(e) => (None, Some(e)),
+            };
+            push(&events, BackendEvent::DeviceImage { did, path, error });
+        });
+    if spawned.is_err() {
+        push(
+            &events_for_err,
+            BackendEvent::DeviceImage {
+                did: did_for_err,
+                path: None,
+                error: Some("无法启动官方设备图片解析线程".into()),
+            },
+        );
+    }
+}
+
+/// 摄像头快照轮询线程：约每秒 1 帧写入 a / b 交替文件，通过事件把新帧路径推给界面。
+/// 失败时不会伪造画面；连续 3 次失败才推送一条「等待摄像机应答」的非致命提示。
+fn spawn_camera_poller(
+    did: String,
+    frame_url: String,
+    frame_dir: PathBuf,
+    stop_flag: Arc<AtomicBool>,
+    events: Events,
+) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("mihome-camera-frames".into())
+        .spawn(move || {
+            let Ok(http) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                // 每次快照用新连接：go2rtc 可能在取完一帧后关闭长连接，避免复用已断开的池化连接。
+                .pool_max_idle_per_host(0)
+                .build()
+            else {
+                return;
+            };
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let mut seq: u64 = 0;
+            let mut fail_streak: u32 = 0;
+            let mut warned = false;
+            while !stop_flag.load(Ordering::SeqCst) {
+                let fetched: Result<(u16, Vec<u8>), String> = rt.block_on(async {
+                    match http.get(&frame_url).send().await {
+                        Ok(resp) => {
+                            let status = resp.status().as_u16();
+                            match resp.bytes().await {
+                                Ok(b) => Ok((status, b.to_vec())),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                });
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let ok_jpeg = match &fetched {
+                    Ok((status, bytes)) => {
+                        (200..300).contains(status)
+                            && bytes.len() > 500
+                            && bytes.starts_with(&[0xFF, 0xD8])
+                    }
+                    Err(_) => false,
+                };
+                if ok_jpeg {
+                    if let Ok((_, bytes)) = fetched {
+                        let slot = if seq % 2 == 0 { "a" } else { "b" };
+                        let path = frame_dir.join(format!(
+                            "frame-{}-{slot}.jpg",
+                            camera::stream_name(&did)
+                        ));
+                        if std::fs::write(&path, &bytes).is_ok() {
+                            seq += 1;
+                            fail_streak = 0;
+                            if warned {
+                                warned = false;
+                                push(
+                                    &events,
+                                    BackendEvent::CameraWarn {
+                                        did: did.clone(),
+                                        warn: None,
+                                    },
+                                );
+                            }
+                            push(
+                                &events,
+                                BackendEvent::CameraFrame {
+                                    did: did.clone(),
+                                    path: path.to_string_lossy().into_owned(),
+                                    seq,
+                                    at_ms: store::now_ms(),
+                                },
+                            );
+                        }
+                    }
+                    rt.block_on(async { tokio::time::sleep(Duration::from_millis(650)).await });
+                } else {
+                    fail_streak = fail_streak.saturating_add(1);
+                    if !warned && fail_streak >= 3 {
+                        warned = true;
+                        push(
+                            &events,
+                            BackendEvent::CameraWarn {
+                                did: did.clone(),
+                                warn: Some(
+                                    "正在等待摄像机应答…首次 P2P 握手可能需要几秒；若长时间无画面，请确认摄像机在线、与电脑在同一局域网，并在米家 App 里打开一次该设备".into(),
+                                ),
+                            },
+                        );
+                    }
+                    rt.block_on(async { tokio::time::sleep(Duration::from_millis(1500)).await });
+                }
+            }
+        })
+        .map(|_| ())
+}
+
 fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -188,9 +575,87 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
     let mut last_history_at: i64 = 0;
     let mut plug_did: Option<String> = None;
     let mut plug_has_aux = false;
+    // 通用设备（Role::Other）当前选中的设备：规格、生效的适配档与元信息。
+    let mut generic_did: Option<String> = None;
+    let mut generic_spec: Option<Value> = None;
+    let mut generic_profile: Option<Profile> = None;
+    let mut generic_meta: Option<(String, String, String)> = None; // (model, firmware, name)
+    let mut generic_values: BTreeMap<String, Value> = BTreeMap::new();
+    // 正在进行的 AI 适配所属设备（Null 表示没有）；生成在独立线程执行，不阻塞电量轮询。
+    let mut generic_adapt_inflight: Option<String> = None;
+    // 当前摄像头预览的 go2rtc 子进程；None = 没有预览在运行。
+    let mut camera_rt: Option<CameraRuntime> = None;
+    let mut camera_did_active: Option<String> = None;
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
+            Cmd::IssueExportDone { url, zip, note } => {
+                push(&events, BackendEvent::IssueReady { url, zip, note });
+            }
+            Cmd::IssueOpenUrl { url } => {
+                let ev = events.clone();
+                let _ = std::thread::Builder::new()
+                    .name("mihome-issue-open".into())
+                    .spawn(move || {
+                        let (ok, _) = crate::model::launch_browser_url(&url);
+                        push(
+                            &ev,
+                            BackendEvent::Notice(if ok {
+                                "已在浏览器打开 GitHub 新建 Issue".into()
+                            } else {
+                                "打开浏览器失败，请复制链接手动粘贴".into()
+                            }),
+                        );
+                    });
+            }
+            Cmd::OpenUrlInBrowser { url } => {
+                let ev = events.clone();
+                let _ = std::thread::Builder::new()
+                    .name("mihome-open-url".into())
+                    .spawn(move || {
+                        let (ok, _) = crate::model::launch_browser_url(&url);
+                        push(
+                            &ev,
+                            BackendEvent::Notice(if ok {
+                                "已在默认浏览器打开本机画面源播放器（仅 127.0.0.1）".into()
+                            } else {
+                                "无法自动打开浏览器，请手动访问本机画面源地址".into()
+                            }),
+                        );
+                    });
+            }
+            Cmd::IssueReveal { path } => {
+                let ev = events.clone();
+                let _ = std::thread::Builder::new()
+                    .name("mihome-issue-reveal".into())
+                    .spawn(move || {
+                        let (ok, _) = crate::model::reveal_in_explorer(&path);
+                        push(
+                            &ev,
+                            BackendEvent::Notice(if ok {
+                                "已打开诊断包所在文件夹".into()
+                            } else {
+                                "打开文件夹失败，请复制路径手动定位".into()
+                            }),
+                        );
+                    });
+            }
+            Cmd::IssueCopy { text } => {
+                let ev = events.clone();
+                let _ = std::thread::Builder::new()
+                    .name("mihome-issue-copy".into())
+                    .spawn(move || {
+                        let ok = crate::model::copy_text_to_clipboard(&text);
+                        push(
+                            &ev,
+                            BackendEvent::Notice(if ok {
+                                "已复制到剪贴板".into()
+                            } else {
+                                "复制失败".into()
+                            }),
+                        );
+                    });
+            }
             Cmd::Boot => {
                 let snap = auth::do_session(&app);
                 let logged_in = snap.get("logged_in").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -436,6 +901,694 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
                 push(&events, BackendEvent::Plug { data, error: err, history: plug_samples.clone() });
                 push(&events, BackendEvent::PlugWriteDone);
             }
+            Cmd::LoadGenericDevice { did, model, name, firmware, pd_id, icon_url, subclass_id } => {
+                generic_did = Some(did.clone());
+                generic_spec = None;
+                generic_profile = None;
+                generic_meta = Some((model.clone(), firmware.clone(), name.clone()));
+                generic_values.clear();
+                // 官方设备图片后台解析（设备列表封面 → 替换图标目录 → 产品配置 icon_real → pd_id CDN）。
+                spawn_device_image_fetch(
+                    app.clone(),
+                    ArtworkRequest {
+                        did: did.clone(),
+                        model: model.clone(),
+                        icon_url,
+                        subclass_id,
+                        pd_id,
+                    },
+                    events.clone(),
+                );
+                let fetched = match ai::http_client() {
+                    Ok(client) => rt.block_on(mihome_app::spec::spec_for(&client, &model)),
+                    Err(e) => Err(e),
+                };
+                // 等待期间已经切到别的设备：这次结果作废，不覆盖新设备的状态。
+                if generic_did.as_deref() != Some(did.as_str()) {
+                    continue;
+                }
+                match fetched {
+                    Ok(spec) => {
+                        let cached = profile::load_cached(&spec, &firmware);
+                        let (p, error) = match cached {
+                            Some(p) => (Some(p), None),
+                            None => {
+                                let rule = profile::rule_profile(&spec, &firmware, &name);
+                                if rule.sections.is_empty() {
+                                    let msg = rule
+                                        .notes
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| "该设备的规格里没有可读写的属性，无法生成通用页".into());
+                                    (None, Some(msg))
+                                } else {
+                                    // 规则基线也写缓存（source = rule），下次直接复用；AI 生成后会覆盖它。
+                                    let _ = profile::save_profile(&rule);
+                                    (Some(rule), None)
+                                }
+                            }
+                        };
+                        generic_spec = Some(spec);
+                        generic_profile = p.clone();
+                        push(
+                            &events,
+                            BackendEvent::GenericProfile { did: did.clone(), profile: p.clone(), error },
+                        );
+                        // 之前缓存过的官方插件摘要直接回显（不自动联网下载）。
+                        if let Some(digest) = plugin::load_digest(&model) {
+                            push(
+                                &events,
+                                BackendEvent::OfficialPlugin {
+                                    did: did.clone(),
+                                    digest: Some(digest),
+                                    error: None,
+                                },
+                            );
+                        }
+                        if let Some(prof) = &p {
+                            let (values, verr) = read_generic_values(&rt, &app, &did, prof);
+                            if generic_did.as_deref() == Some(did.as_str()) {
+                                generic_values = values.clone();
+                                push(&events, BackendEvent::GenericValues { did, values, error: verr });
+                            }
+                        } else {
+                            push(
+                                &events,
+                                BackendEvent::GenericValues { did, values: BTreeMap::new(), error: None },
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        generic_spec = None;
+                        push(
+                            &events,
+                            BackendEvent::GenericProfile {
+                                did: did.clone(),
+                                profile: None,
+                                error: Some(format!("读取设备规格失败：{e}")),
+                            },
+                        );
+                        push(
+                            &events,
+                            BackendEvent::GenericValues { did, values: BTreeMap::new(), error: None },
+                        );
+                    }
+                }
+            }
+            Cmd::GenericSetProp { siid, piid, value } => {
+                let Some(did) = generic_did.clone() else {
+                    push(&events, BackendEvent::Notice("请先在设备页选择一台通用设备".into()));
+                    push(&events, BackendEvent::GenericWriteDone);
+                    continue;
+                };
+                let prop = format!("{siid}.{piid}");
+                let ctl: Option<Control> = generic_profile.as_ref().and_then(|p| {
+                    p.sections
+                        .iter()
+                        .flat_map(|s| s.controls.iter())
+                        .find(|c| c.prop == prop && c.widget.is_writable())
+                        .cloned()
+                });
+                let Some(ctl) = ctl else {
+                    push(
+                        &events,
+                        BackendEvent::Notice(format!("属性 {prop} 未在适配档中开放写入，已拒绝")),
+                    );
+                    push(&events, BackendEvent::GenericWriteDone);
+                    continue;
+                };
+                if !profile::accepts_value(&ctl, &value) {
+                    push(
+                        &events,
+                        BackendEvent::Notice(format!("写入值不符合「{}」的控件约束，已拒绝", ctl.label)),
+                    );
+                    push(&events, BackendEvent::GenericWriteDone);
+                    continue;
+                }
+                match rt.block_on(auth::do_set_prop(&app, &did, siid, piid, value)) {
+                    Ok(_) => push(
+                        &events,
+                        BackendEvent::Notice(format!("「{}」已写入，正在回读…", ctl.label)),
+                    ),
+                    Err(e) => push(
+                        &events,
+                        BackendEvent::Notice(format!("「{}」写入失败：{e}", ctl.label)),
+                    ),
+                }
+                // 设备真正生效比云端写入 ack 晚：等一拍再回读，成败都以设备回读为准。
+                rt.block_on(async { tokio::time::sleep(Duration::from_millis(1200)).await });
+                if let Some(p) = &generic_profile {
+                    let (values, verr) = read_generic_values(&rt, &app, &did, p);
+                    if generic_did.as_deref() == Some(did.as_str()) {
+                        generic_values = values.clone();
+                        push(
+                            &events,
+                            BackendEvent::GenericValues { did: did.clone(), values, error: verr },
+                        );
+                    }
+                }
+                push(&events, BackendEvent::GenericWriteDone);
+            }
+            Cmd::GenerateGenericProfile => {
+                let Some(did) = generic_did.clone() else {
+                    push(&events, BackendEvent::Notice("请先在设备页选择一台通用设备".into()));
+                    continue;
+                };
+                let Some(spec) = generic_spec.clone() else {
+                    push(
+                        &events,
+                        BackendEvent::GenericAdapt {
+                            did,
+                            profile: None,
+                            error: Some("设备规格尚未加载成功，无法生成适配档".into()),
+                        },
+                    );
+                    continue;
+                };
+                let Some((_model, firmware, name)) = generic_meta.clone() else {
+                    push(
+                        &events,
+                        BackendEvent::GenericAdapt {
+                            did,
+                            profile: None,
+                            error: Some("缺少设备信息，无法生成适配档".into()),
+                        },
+                    );
+                    continue;
+                };
+                let cfg = mihome_app::settings::Settings::load();
+                if !cfg.ai_enabled {
+                    push(
+                        &events,
+                        BackendEvent::GenericAdapt {
+                            did,
+                            profile: None,
+                            error: Some("AI 自适应未开启：请到设置页开启并填写接口与模型".into()),
+                        },
+                    );
+                    continue;
+                }
+                if generic_adapt_inflight.is_some() {
+                    // 界面在点击时已乐观置为「生成中」，必须回一个结束事件让它恢复按钮。
+                    push(
+                        &events,
+                        BackendEvent::GenericAdapt {
+                            did,
+                            profile: None,
+                            error: Some("另一台设备的 AI 适配正在生成中，请稍候再试".into()),
+                        },
+                    );
+                    continue;
+                }
+                let key = ai::load_api_key().unwrap_or_default();
+                // 若之前获取过官方插件：把 bundle 摘要作为可选参考一起交给 AI（仍以 MIoT 规格校验为准）。
+                let plugin_hints = plugin::load_digest(&_model).map(|d| plugin::prompt_hints(&d));
+                let current = if generic_values.is_empty() {
+                    None
+                } else {
+                    Some(Value::Object(generic_values.clone().into_iter().collect()))
+                };
+                let base_url = cfg.ai_base_url.clone();
+                let model = cfg.ai_model.clone();
+                let tx = cmd_tx.clone();
+                let did_bg = did.clone();
+                generic_adapt_inflight = Some(did.clone());
+                push(&events, BackendEvent::GenericAdaptStart { did: did.clone() });
+                // AI 请求可能耗时数十秒（含一次重试）：放到独立线程，worker 继续处理电量轮询 / 其它命令。
+                let spawned = thread::Builder::new()
+                    .name("mihome-ai-adapt".into())
+                    .spawn(move || {
+                        let outcome = match ai::http_client() {
+                            Ok(client) => match tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                            {
+                                Ok(rt2) => rt2
+                                    .block_on(ai::generate_profile(
+                                        &client,
+                                        &base_url,
+                                        &model,
+                                        &key,
+                                        &spec,
+                                        &name,
+                                        &firmware,
+                                        current.as_ref(),
+                                        plugin_hints.as_deref(),
+                                    ))
+                                    .map(|out| (out.profile, out.attempts)),
+                                Err(e) => Err(format!("AI 后台运行时初始化失败：{e}")),
+                            },
+                            Err(e) => Err(e),
+                        };
+                        let _ = tx.send(Cmd::GenericAdaptReady { did: did_bg, outcome });
+                    });
+                if let Err(e) = spawned {
+                    generic_adapt_inflight = None;
+                    push(
+                        &events,
+                        BackendEvent::GenericAdapt {
+                            did,
+                            profile: None,
+                            error: Some(format!("无法启动 AI 适配线程：{e}")),
+                        },
+                    );
+                }
+            }
+            Cmd::GenericAdaptReady { did, outcome } => {
+                // 无论结果属于哪台设备，都释放「生成中」标记（同一时刻只允许一个生成任务）。
+                generic_adapt_inflight = None;
+                if generic_did.as_deref() != Some(did.as_str()) {
+                    // 等待期间用户已切到别的设备：丢弃这次结果，不覆盖新设备的界面与状态。
+                    continue;
+                }
+                match outcome {
+                    Ok((p, attempts)) => {
+                        let saved = profile::save_profile(&p);
+                        let n: usize = p.sections.iter().map(|s| s.controls.len()).sum();
+                        generic_profile = Some(p.clone());
+                        push(
+                            &events,
+                            BackendEvent::GenericAdapt {
+                                did: did.clone(),
+                                profile: Some(p.clone()),
+                                error: None,
+                            },
+                        );
+                        match saved {
+                            Ok(()) => push(
+                                &events,
+                                BackendEvent::Notice(format!(
+                                    "AI 适配已生成 · {n} 个控件 · {attempts} 次请求 · 已缓存（未在真机验证）"
+                                )),
+                            ),
+                            Err(e) => push(
+                                &events,
+                                BackendEvent::Notice(format!(
+                                    "AI 适配已生成 · {n} 个控件，但写入缓存失败：{e}"
+                                )),
+                            ),
+                        }
+                        let (values, verr) = read_generic_values(&rt, &app, &did, &p);
+                        generic_values = values.clone();
+                        push(
+                            &events,
+                            BackendEvent::GenericValues { did, values, error: verr },
+                        );
+                    }
+                    Err(e) => push(
+                        &events,
+                        BackendEvent::GenericAdapt { did, profile: None, error: Some(e) },
+                    ),
+                }
+            }
+            Cmd::CameraStart { did, pd_id, icon_url, subclass_id, devices } => {
+                // 同一时刻只保留一路预览：先停旧进程并清理它的临时配置。
+                if let Some(mut old) = camera_rt.take() {
+                    old.shutdown();
+                }
+                camera_did_active = None;
+                push(
+                    &events,
+                    BackendEvent::CameraStatus {
+                        did: did.clone(),
+                        starting: true,
+                        running: false,
+                        error: None,
+                        web_url: None,
+                    },
+                );
+                let target = match camera::resolve_target(&devices, &did) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        push_camera_fail(&events, &did, e);
+                        continue;
+                    }
+                };
+                spawn_device_image_fetch(
+                    app.clone(),
+                    ArtworkRequest {
+                        did: did.clone(),
+                        model: target.model.clone(),
+                        icon_url,
+                        subclass_id,
+                        pd_id,
+                    },
+                    events.clone(),
+                );
+                // 只从内存会话里取 uid / passToken，不落盘、不写日志、不进事件。
+                let creds = {
+                    match app.0.lock() {
+                        Ok(st) => match &st.session {
+                            Some(s) => Some((s.user_id.clone(), camera::pass_token(s))),
+                            None => None,
+                        },
+                        Err(_) => None,
+                    }
+                };
+                let Some((uid, token)) = creds else {
+                    push_camera_fail(&events, &did, "请先登录小米账号，再开始摄像头预览".into());
+                    continue;
+                };
+                if uid.trim().is_empty() {
+                    push_camera_fail(&events, &did, "当前会话缺少小米账号 uid，无法完成摄像头 P2P 握手".into());
+                    continue;
+                }
+                let Some(pass_token) = token else {
+                    push_camera_fail(
+                        &events,
+                        &did,
+                        "当前登录会话里没有 passToken，无法完成摄像头 P2P 握手。请在设置里退出登录后重新扫码或密码登录，再回到设备页尝试".into(),
+                    );
+                    continue;
+                };
+                let Some(exe) = camera::find_go2rtc() else {
+                    push_camera_fail(
+                        &events,
+                        &did,
+                        "未找到 go2rtc 画面源（assets/tools/go2rtc.exe）。请确认发布包完整，或设置环境变量 MIHOME_GO2RTC 指向 go2rtc.exe".into(),
+                    );
+                    continue;
+                };
+                let (Some(api_port), Some(rtsp_port), Some(webrtc_port)) =
+                    (free_local_port(), free_local_port(), free_local_port())
+                else {
+                    push_camera_fail(&events, &did, "无法在本机回环地址上分配空闲端口".into());
+                    continue;
+                };
+                let dir = camera_dir();
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    push_camera_fail(&events, &did, format!("无法创建摄像头数据目录：{e}"));
+                    continue;
+                }
+                let exe_dir = exe
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| dir.clone());
+                let config_path = dir.join("go2rtc.yaml");
+                let pid_path = dir.join("go2rtc.pid");
+                let log_path = dir.join("go2rtc.log");
+                let stream = camera::stream_name(&did);
+                let src_url = camera::build_xiaomi_url(&target, &uid);
+                let yaml = camera::build_go2rtc_yaml(
+                    &uid,
+                    &pass_token,
+                    api_port,
+                    rtsp_port,
+                    webrtc_port,
+                    &[(stream.clone(), src_url)],
+                );
+                kill_stale_go2rtc(&pid_path);
+                if let Err(e) = std::fs::write(&config_path, yaml.as_bytes()) {
+                    push_camera_fail(&events, &did, format!("写入画面源配置失败：{e}"));
+                    continue;
+                }
+                let log_file = match std::fs::File::create(&log_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&config_path);
+                        push_camera_fail(&events, &did, format!("创建画面源日志失败：{e}"));
+                        continue;
+                    }
+                };
+                let log_err = match log_file.try_clone() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&config_path);
+                        push_camera_fail(&events, &did, format!("创建画面源日志失败：{e}"));
+                        continue;
+                    }
+                };
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.arg("-config")
+                    .arg(&config_path)
+                    .current_dir(&exe_dir)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::from(log_file))
+                    .stderr(std::process::Stdio::from(log_err));
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&config_path);
+                        push_camera_fail(&events, &did, format!("启动 go2rtc 失败：{e}"));
+                        continue;
+                    }
+                };
+                let _ = std::fs::write(&pid_path, child.id().to_string());
+                let http = match reqwest::Client::builder()
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&config_path);
+                        let _ = std::fs::remove_file(&pid_path);
+                        push_camera_fail(&events, &did, format!("初始化画面源 HTTP 客户端失败：{e}"));
+                        continue;
+                    }
+                };
+                // 等 go2rtc 本机 API 就绪（不等待摄像机出画面，那一步由快照轮询重试）。
+                let mut ready = false;
+                let mut exit_note: Option<String> = None;
+                for _ in 0..25 {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        exit_note = Some(format!("画面源进程提前退出（{status}）"));
+                        break;
+                    }
+                    if let Ok(resp) = rt.block_on(http.get(camera::streams_api_url(api_port)).send()) {
+                        if resp.status().is_success() {
+                            ready = true;
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                if !ready {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&config_path);
+                    let _ = std::fs::remove_file(&pid_path);
+                    let detail = exit_note.unwrap_or_else(|| "等待本机画面源 API 就绪超时".into());
+                    push_camera_fail(
+                        &events,
+                        &did,
+                        format!("{detail}。可查看数据目录 camera/go2rtc.log 排查（仅在本机）"),
+                    );
+                    continue;
+                }
+                let stop_flag = Arc::new(AtomicBool::new(false));
+                camera_rt = Some(CameraRuntime {
+                    child,
+                    stop_flag: stop_flag.clone(),
+                    config_path: config_path.clone(),
+                    pid_path: pid_path.clone(),
+                    stream_name: stream.clone(),
+                });
+                camera_did_active = Some(did.clone());
+                push(
+                    &events,
+                    BackendEvent::CameraStatus {
+                        did: did.clone(),
+                        starting: false,
+                        running: true,
+                        error: None,
+                        web_url: Some(camera::web_player_url(api_port, &stream)),
+                    },
+                );
+
+                // 快照轮询线程：约每秒 1 帧，写入 a / b 两个文件交替，驱动界面刷新。
+                let did_p = did.clone();
+                let frame_url = camera::frame_url(api_port, &stream);
+                let frame_dir = dir.join("frames");
+                let _ = std::fs::create_dir_all(&frame_dir);
+                let spawn = spawn_camera_poller(
+                    did_p,
+                    frame_url,
+                    frame_dir,
+                    stop_flag.clone(),
+                    events.clone(),
+                );
+                if spawn.is_err() {
+                    if let Some(mut c) = camera_rt.take() {
+                        c.shutdown();
+                    }
+                    camera_did_active = None;
+                    push_camera_fail(&events, &did, "无法启动本机快照轮询线程".into());
+                }
+            }
+            Cmd::CameraStop => {
+                if let Some(mut c) = camera_rt.take() {
+                    c.shutdown();
+                }
+                if let Some(did) = camera_did_active.take() {
+                    push(
+                        &events,
+                        BackendEvent::CameraStatus {
+                            did,
+                            starting: false,
+                            running: false,
+                            error: None,
+                            web_url: None,
+                        },
+                    );
+                }
+            }
+            Cmd::FetchOfficialPlugin { did, model } => {
+                // 官方 App 的同名接口只依赖已签名的小米会话，不要求 accessKey；
+                // 设置页 / 环境变量里的插件 key 仅作为可选附加字段保留。
+                let key = plugin_access_key().unwrap_or_default();
+                let app2 = app.clone();
+                let tx = cmd_tx.clone();
+                let did_bg = did.clone();
+                let model_bg = model.clone();
+                let spawned = thread::Builder::new()
+                    .name("mihome-plugin-fetch".into())
+                    .spawn(move || {
+                        let outcome = match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(rt2) => rt2.block_on(plugin::fetch_plugin(&app2, &model_bg, &key)),
+                            Err(e) => Err(format!("插件后台运行时初始化失败：{e}")),
+                        };
+                        let _ = tx.send(Cmd::OfficialPluginReady {
+                            did: did_bg,
+                            outcome,
+                        });
+                    });
+                if spawned.is_err() {
+                    push(
+                        &events,
+                        BackendEvent::OfficialPlugin {
+                            did,
+                            digest: None,
+                            error: Some("无法启动官方插件获取线程".into()),
+                        },
+                    );
+                }
+            }
+            Cmd::OfficialPluginReady { did, outcome } => match outcome {
+                Ok(digest) => {
+                    push(
+                        &events,
+                        BackendEvent::Notice(format!(
+                            "官方插件 v{} 已获取并缓存 · main.bundle {:.1} MB · {} 个页面 / {} 个属性引用 / {} 条中文文案",
+                            digest.info.version,
+                            digest.bundle_bytes as f64 / 1_048_576.0,
+                            digest.page_names.len(),
+                            digest.prop_refs.len(),
+                            digest.labels.len()
+                        )),
+                    );
+                    push(
+                        &events,
+                        BackendEvent::OfficialPlugin {
+                            did,
+                            digest: Some(digest),
+                            error: None,
+                        },
+                    );
+                }
+                Err(e) => push(
+                    &events,
+                    BackendEvent::OfficialPlugin {
+                        did,
+                        digest: None,
+                        error: Some(e),
+                    },
+                ),
+            },
+            Cmd::FetchAvailableModels { base_url, api_key } => {
+                // 独立按钮「获取可用模型」：请求当前接口地址的 GET {base_url}/models（OpenAI 兼容）。
+                // 支持 Magpie（127.0.0.1:3425/v1，Key magpie）、Ollama、DeepSeek 等任何兼容服务。
+                // 输入框里的 key 为空时回退到 DPAPI 已保存的 ai_key.bin；本地无 Key 服务可留空。
+                let ui_key = api_key.trim().to_string();
+                let tx = cmd_tx.clone();
+                let spawned = thread::Builder::new()
+                    .name("mihome-available-models".into())
+                    .spawn(move || {
+                        let outcome: Result<Vec<RemoteModel>, String> = (|| {
+                            let url = crate::model::available_models_url(&base_url)?;
+                            let key = if ui_key.is_empty() {
+                                ai::load_api_key().unwrap_or_default()
+                            } else {
+                                ui_key
+                            };
+                            let rt2 = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|e| format!("可用模型读取运行时初始化失败：{e}"))?;
+                            rt2.block_on(async {
+                                let client = reqwest::Client::builder()
+                                    .connect_timeout(Duration::from_millis(2500))
+                                    .timeout(Duration::from_secs(8))
+                                    .build()
+                                    .map_err(|e| format!("初始化可用模型请求失败：{e}"))?;
+                                let mut req = client.get(&url);
+                                if !key.trim().is_empty() {
+                                    req = req.header("Authorization", format!("Bearer {}", key.trim()));
+                                }
+                                let resp = req.send().await.map_err(|e| {
+                                    if url.starts_with("http://127.0.0.1:3425/") {
+                                        format!("未连接到本机 Magpie 网关（127.0.0.1:3425）：{e}；请先启动 Magpie 后重试")
+                                    } else if url.contains("localhost") || url.contains("127.0.0.1") {
+                                        format!("请求本机服务 {url} 失败：{e}；请确认服务已启动")
+                                    } else {
+                                        format!("请求 {url} 失败：{e}；请检查网络与接口地址")
+                                    }
+                                })?;
+                                if !resp.status().is_success() {
+                                    return Err(format!(
+                                        "GET {url} 返回 HTTP {}；请检查接口地址、API Key，或该服务是否支持 OpenAI 兼容的 /models 端点",
+                                        resp.status().as_u16()
+                                    ));
+                                }
+                                let bytes = resp
+                                    .bytes()
+                                    .await
+                                    .map_err(|e| format!("读取可用模型列表失败：{e}"))?;
+                                if bytes.len() > 8 * 1024 * 1024 {
+                                    return Err("可用模型列表过大，已拒绝".into());
+                                }
+                                let v: Value = serde_json::from_slice(&bytes)
+                                    .map_err(|e| format!("解析可用模型列表失败：{e}"))?;
+                                crate::model::parse_available_models(&v)
+                            })
+                        })();
+                        let _ = tx.send(Cmd::AvailableModelsReady { outcome });
+                    });
+                if spawned.is_err() {
+                    push(
+                        &events,
+                        BackendEvent::AvailableModels {
+                            models: Vec::new(),
+                            error: Some("无法启动可用模型读取线程".into()),
+                        },
+                    );
+                }
+            }
+            Cmd::AvailableModelsReady { outcome } => match outcome {
+                Ok(models) => push(
+                    &events,
+                    BackendEvent::AvailableModels {
+                        models,
+                        error: None,
+                    },
+                ),
+                Err(e) => push(
+                    &events,
+                    BackendEvent::AvailableModels {
+                        models: Vec::new(),
+                        error: Some(e),
+                    },
+                ),
+            },
             Cmd::ApplySessionPolicy { remember, reason } => {
                 let (ok, message) = if remember {
                     let session = app.0.lock().ok().and_then(|st| st.session.clone());
@@ -489,12 +1642,180 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
                 let _ = ok;
                 push(&events, BackendEvent::SessionPolicyApplied { message });
             }
+            Cmd::CheckUpdate => {
+                // 查询 GitHub Releases 最新版本（只访问 api.github.com，不上传任何本机数据）。
+                let ev = events.clone();
+                let _ = thread::Builder::new()
+                    .name("mihome-update-check".into())
+                    .spawn(move || {
+                        let current = env!("CARGO_PKG_VERSION").to_string();
+                        let mut info = UpdateInfo::idle(&current);
+                        info.phase = UpdatePhase::Checking;
+                        push(&ev, BackendEvent::Update(info.clone()));
+                        let outcome = match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(rt2) => rt2.block_on(async {
+                                let client = reqwest::Client::builder()
+                                    .connect_timeout(Duration::from_secs(6))
+                                    .timeout(Duration::from_secs(12))
+                                    .build()
+                                    .map_err(|e| e.to_string())?;
+                                update::fetch_latest(&client, &update::repo()).await
+                            }),
+                            Err(e) => Err(format!("更新检查运行时初始化失败：{e}")),
+                        };
+                        match outcome {
+                            Ok(rel) => {
+                                info.latest = Some(rel.version.clone());
+                                if update::is_newer(&current, &rel.version) {
+                                    info.phase = UpdatePhase::Available;
+                                    info.asset_name = Some(rel.asset_name);
+                                    info.url = Some(rel.url);
+                                    info.is_zip = rel.is_zip;
+                                    info.size = rel.size;
+                                    info.notes = rel.notes;
+                                } else {
+                                    info.phase = UpdatePhase::UpToDate;
+                                }
+                            }
+                            Err(e) => {
+                                info.phase = UpdatePhase::Failed;
+                                info.error = Some(e);
+                            }
+                        }
+                        push(&ev, BackendEvent::Update(info));
+                    });
+            }
+            Cmd::DownloadUpdate {
+                url,
+                version,
+                asset_name,
+                is_zip,
+            } => {
+                // 下载安装包到数据目录 update/，就绪后用更新器替换并重启（Windows）。
+                let ev = events.clone();
+                let _ = thread::Builder::new()
+                    .name("mihome-update-dl".into())
+                    .spawn(move || {
+                        let current = env!("CARGO_PKG_VERSION").to_string();
+                        let mut info = UpdateInfo::idle(&current);
+                        info.phase = UpdatePhase::Downloading;
+                        info.latest = Some(version.clone());
+                        info.asset_name = Some(asset_name.clone());
+                        info.url = Some(url.clone());
+                        info.is_zip = is_zip;
+                        push(&ev, BackendEvent::Update(info.clone()));
+
+                        let dest_dir = store::dir().join("update");
+                        let _ = std::fs::create_dir_all(&dest_dir);
+                        let raw = dest_dir.join(if is_zip {
+                            format!("mihome-update-{version}.zip")
+                        } else {
+                            format!("mihome-update-{version}.exe")
+                        });
+                        let mut last = std::time::Instant::now();
+                        let evp = ev.clone();
+                        let mut pinfo = info.clone();
+                        let dl = match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(rt2) => rt2.block_on(async {
+                                let client = reqwest::Client::builder()
+                                    .connect_timeout(Duration::from_secs(10))
+                                    .build()
+                                    .map_err(|e| e.to_string())?;
+                                update::download_with_progress(
+                                    &client,
+                                    &url,
+                                    &raw,
+                                    300 * 1024 * 1024,
+                                    |got, total| {
+                                        pinfo.downloaded = got;
+                                        pinfo.total = total;
+                                        if last.elapsed() >= Duration::from_millis(300) {
+                                            last = std::time::Instant::now();
+                                            push(&evp, BackendEvent::Update(pinfo.clone()));
+                                        }
+                                    },
+                                )
+                                .await
+                            }),
+                            Err(e) => Err(format!("下载运行时初始化失败：{e}")),
+                        };
+                        let new_exe = match dl {
+                            Ok(p) => {
+                                if is_zip {
+                                    update::extract_exe_from_zip(&p, &dest_dir)
+                                } else {
+                                    Ok(p)
+                                }
+                            }
+                            Err(e) => Err(e),
+                        };
+                        match new_exe {
+                            Ok(exe_new) => {
+                                info.downloaded =
+                                    std::fs::metadata(&exe_new).map(|m| m.len()).unwrap_or(0);
+                                info.total = info.downloaded;
+                                info.phase = UpdatePhase::Ready;
+                                push(&ev, BackendEvent::Update(info.clone()));
+                                match std::env::current_exe().ok() {
+                                    Some(cur) => {
+                                        if update::schedule_apply_windows(
+                                            &cur,
+                                            &exe_new,
+                                            std::process::id(),
+                                        )
+                                        .is_ok()
+                                        {
+                                            // 给界面一点时间显示「即将重启」，再退出交给更新器替换。
+                                            std::thread::sleep(Duration::from_millis(600));
+                                            std::process::exit(0);
+                                        } else {
+                                            info.phase = UpdatePhase::Failed;
+                                            info.error = Some(
+                                                "已下载，但无法启动更新器；请手动从发布页安装".into(),
+                                            );
+                                            push(&ev, BackendEvent::Update(info));
+                                        }
+                                    }
+                                    None => {
+                                        info.phase = UpdatePhase::Failed;
+                                        info.error = Some(format!(
+                                            "已下载到 {}，但无法定位当前程序路径；请手动替换",
+                                            exe_new.display()
+                                        ));
+                                        push(&ev, BackendEvent::Update(info));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                info.phase = UpdatePhase::Failed;
+                                info.error = Some(e);
+                                push(&ev, BackendEvent::Update(info));
+                            }
+                        }
+                    });
+            }
             Cmd::Logout => {
                 QR_GEN.fetch_add(1, Ordering::SeqCst);
                 auth::do_logout(&app);
                 station_did = None;
                 plug_did = None;
                 plug_has_aux = false;
+                generic_did = None;
+                generic_spec = None;
+                generic_profile = None;
+                generic_meta = None;
+                generic_values.clear();
+                generic_adapt_inflight = None;
+                if let Some(mut c) = camera_rt.take() {
+                    c.shutdown();
+                }
+                camera_did_active = None;
                 last_station = None;
                 station_samples.clear();
                 plug_samples.clear();
@@ -618,7 +1939,23 @@ fn load_all(
             let devices = parse_devices(&v);
             // 插座 DID 从当前账号的设备列表解析，不再写死某一个设备 ID。
             *plug_did = plug_did_of(&devices);
+            // 未预置的「其他设备」没有专门页面素材：进入设备页前就后台解析米家官方图片，
+            // 先推 Devices 再推 DeviceImage，保证界面收到图片事件时设备行已存在。
+            let artwork_reqs: Vec<ArtworkRequest> = devices
+                .iter()
+                .filter(|d| d.role() == Role::Other)
+                .map(|d| ArtworkRequest {
+                    did: d.did.clone(),
+                    model: d.model.clone(),
+                    icon_url: d.icon_url.clone(),
+                    subclass_id: d.subclass_id.clone(),
+                    pd_id: d.pd_id.clone(),
+                })
+                .collect();
             push(events, BackendEvent::Devices { devices, error: None });
+            for req in artwork_reqs {
+                spawn_device_image_fetch(app.clone(), req, events.clone());
+            }
         }
         Err(e) => push(events, BackendEvent::Devices { devices: Vec::new(), error: Some(e) }),
     }
@@ -923,6 +2260,62 @@ fn fetch_plug(
     }
 }
 
+/// 把适配档里的 `"siid.piid"` 解析成数字。
+fn parse_prop_id(prop: &str) -> Option<(u32, u32)> {
+    let (a, b) = prop.trim().split_once('.')?;
+    let siid: u32 = a.parse().ok()?;
+    let piid: u32 = b.parse().ok()?;
+    if siid == 0 || piid == 0 {
+        return None;
+    }
+    Some((siid, piid))
+}
+
+/// 适配档里出现的全部属性（按控件顺序去重）。
+fn generic_items(p: &Profile) -> Vec<Value> {
+    let mut seen: HashSet<(u32, u32)> = HashSet::new();
+    let mut items = Vec::new();
+    for ctl in p.sections.iter().flat_map(|s| s.controls.iter()) {
+        if let Some((siid, piid)) = parse_prop_id(&ctl.prop) {
+            if seen.insert((siid, piid)) {
+                items.push(json!({"siid": siid, "piid": piid}));
+            }
+        }
+    }
+    items
+}
+
+/// 读取适配档涉及的全部属性。`auth::do_prop_get` 一次最多 40 项，超过则分批；
+/// 只有设备返回 `code == 0` 的属性会进入结果 map —— 缺失就是未知，不填 0。
+fn read_generic_values(
+    rt: &tokio::runtime::Runtime,
+    app: &Arc<mihome_app::App>,
+    did: &str,
+    p: &Profile,
+) -> (BTreeMap<String, Value>, Option<String>) {
+    let items = generic_items(p);
+    let mut values: BTreeMap<String, Value> = BTreeMap::new();
+    let mut errors: Vec<String> = Vec::new();
+    for chunk in items.chunks(30) {
+        match rt.block_on(auth::do_prop_get(app, did, chunk.to_vec())) {
+            Ok(v) => {
+                if let Some(keys) = v.get("keys").and_then(|k| k.as_object()) {
+                    for (k, val) in keys {
+                        values.insert(k.clone(), val.clone());
+                    }
+                }
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    let error = if errors.is_empty() {
+        None
+    } else {
+        Some(format!("读取设备属性失败：{}", errors.join("；")))
+    };
+    (values, error)
+}
+
 fn fetch_health(
     rt: &tokio::runtime::Runtime,
     app: &Arc<mihome_app::App>,
@@ -997,6 +2390,23 @@ fn parse_devices(v: &Value) -> Vec<DeviceRecord> {
                     home: d.get("home").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     room: d.get("room").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     pd_id: d.get("pd_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    icon_url: d.get("icon_url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    subclass_id: d
+                        .get("subclass_id")
+                        .map(|x| match x {
+                            Value::String(s) => s.trim().to_string(),
+                            Value::Number(n) => n.to_string(),
+                            _ => String::new(),
+                        })
+                        .unwrap_or_default(),
+                    image_path: None,
+                    // 米家 /home/device_list 原始字段名是 localip；自家 do_devices 归一后也是 localip。
+                    local_ip: d
+                        .get("local_ip")
+                        .or_else(|| d.get("localip"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                 })
                 .collect()
         })
@@ -1206,6 +2616,12 @@ pub fn load_settings_view() -> SettingsView {
         theme: s.theme,
         last_user: s.last_user,
         power_refresh_secs: s.power_refresh_secs,
+        ai_enabled: s.ai_enabled,
+        ai_base_url: s.ai_base_url,
+        ai_model: s.ai_model,
+        ai_key_saved: mihome_app::ai::api_key_saved(),
+        plugin_access_key: s.plugin_access_key,
+        auto_update: s.auto_update,
     }
 }
 
@@ -1219,8 +2635,22 @@ pub fn save_settings_view(v: &SettingsView) -> Result<(), String> {
     s.console_enabled = v.console_enabled;
     s.last_user = v.last_user.clone();
     s.power_refresh_secs = v.power_refresh_secs;
+    s.ai_enabled = v.ai_enabled;
+    s.ai_base_url = v.ai_base_url.clone();
+    s.ai_model = v.ai_model.clone();
+    s.plugin_access_key = v.plugin_access_key.clone();
+    s.auto_update = v.auto_update;
     s.sanitize();
     s.save()
+}
+
+/// 保存 AI API Key（DPAPI 加密到 ai_key.bin；空串表示清除）。
+pub fn save_ai_api_key(key: &str) -> Result<(), String> {
+    mihome_app::ai::save_api_key(key)
+}
+
+pub fn clear_ai_api_key() -> Result<(), String> {
+    mihome_app::ai::clear_api_key()
 }
 
 pub fn save_last_user(user: &str) {
@@ -1268,6 +2698,11 @@ pub fn session_path() -> String {
 
 pub fn data_dir() -> String {
     store::dir().to_string_lossy().into_owned()
+}
+
+/// 摄像头画面源是否就绪（找到 go2rtc.exe）。
+pub fn camera_tool_available() -> bool {
+    camera::find_go2rtc().is_some()
 }
 
 pub fn app_version() -> &'static str {
@@ -1476,6 +2911,10 @@ mod tests {
             home: String::new(),
             room: String::new(),
             pd_id: String::new(),
+                icon_url: String::new(),
+                subclass_id: String::new(),
+                image_path: None,
+            local_ip: String::new(),
         };
         let devices = vec![
             mk("111", "桌面充电站", "njcuk.enstor.ap01"),
@@ -1503,5 +2942,146 @@ mod tests {
         assert_eq!(SessionFileState::default(), SessionFileState { saved: false, encrypted: false });
     }
 
+    #[test]
+    fn generic_items_parse_and_dedupe_profile_props() {
+        use mihome_app::profile::{Control, Section, Widget};
+        let ctl = |prop: &str| Control {
+            prop: prop.into(),
+            widget: Widget::Readout,
+            label: String::new(),
+            primary: false,
+            unit: None,
+            decimals: None,
+            min: None,
+            max: None,
+            step: None,
+            options: Vec::new(),
+        };
+        let p = Profile {
+            version: 1,
+            model: "demo".into(),
+            firmware: "1.0".into(),
+            spec_hash: "h".into(),
+            source: "rule".into(),
+            title: "x".into(),
+            sections: vec![
+                Section { title: "a".into(), controls: vec![ctl("2.1"), ctl("2.1"), ctl("4.1"), ctl("bad")] },
+                Section { title: "b".into(), controls: vec![ctl("4.2"), ctl("0.5"), ctl("4.1")] },
+            ],
+            notes: Vec::new(),
+        };
+        let items = generic_items(&p);
+        assert_eq!(
+            items,
+            vec![json!({"siid": 2, "piid": 1}), json!({"siid": 4, "piid": 1}), json!({"siid": 4, "piid": 2})]
+        );
+        assert_eq!(parse_prop_id(" 10.20 "), Some((10, 20)));
+        assert_eq!(parse_prop_id("2.1.3"), None);
+        assert_eq!(parse_prop_id("0.1"), None);
+        assert_eq!(parse_prop_id("bad"), None);
+    }
+
+    #[test]
+    fn parse_devices_reads_local_ip_and_camera_role() {
+        let v = json!({"devices": [{
+            "did": "cam-1", "name": "客厅摄像头", "model": "chuangmi.camera.ipc019",
+            "online": true, "local_ip": "192.168.1.20", "room": "客厅", "home": "家",
+            "icon_url": "https://cdn.fds.api.xiaomi.com/custom.png", "subclass_id": "42"
+        }]});
+        let d = &parse_devices(&v)[0];
+        assert_eq!(d.role(), Role::Camera);
+        assert_eq!(d.local_ip, "192.168.1.20");
+        assert_eq!(d.icon_url, "https://cdn.fds.api.xiaomi.com/custom.png");
+        assert_eq!(d.subclass_id, "42");
+        assert!(d.image_path.is_none());
+        // 登录接口 do_devices 归一后的字段名是 localip
+        let v2 = json!({"devices": [{"did": "cam-2", "name": "x", "model": "chuangmi.camera.v6", "localip": "192.168.1.21"}]});
+        assert_eq!(parse_devices(&v2)[0].local_ip, "192.168.1.21");
+        // 普通设备没有 localip 时为空，不伪造
+        let v3 = json!({"devices": [{"did": "p1", "name": "插座", "model": "yutai.plug.fsov8w"}]});
+        assert_eq!(parse_devices(&v3)[0].local_ip, "");
+    }
+
+    #[test]
+    fn camera_poller_writes_alternating_frames_and_stops() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let ss = server_stop.clone();
+        let srv = thread::spawn(move || {
+            let mut body = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+            body.extend(std::iter::repeat(0x5Au8).take(800));
+            while !ss.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        // 测试产物放仓库 tmp/（已 gitignore），不写系统临时目录（某些受限环境不可写）。
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tmp")
+            .join(format!("camera-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let events: Events = Arc::new(Mutex::new(VecDeque::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        spawn_camera_poller(
+            "cam-test".into(),
+            format!("http://{addr}/api/frame.jpeg?src=cam_test"),
+            dir.clone(),
+            stop.clone(),
+            events.clone(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut frames: Vec<(String, u64)> = Vec::new();
+        while std::time::Instant::now() < deadline && frames.len() < 2 {
+            let evs: Vec<BackendEvent> = {
+                let mut q = events.lock().unwrap();
+                q.drain(..).collect()
+            };
+            for ev in evs {
+                if let BackendEvent::CameraFrame { did, path, seq, .. } = ev {
+                    assert_eq!(did, "cam-test");
+                    frames.push((path, seq));
+                }
+            }
+            if frames.len() < 2 {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        server_stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+        assert!(frames.len() >= 2, "expected at least 2 frames, got {}", frames.len());
+        assert_eq!(frames[0].1, 1);
+        assert_eq!(frames[1].1, 2);
+        assert!(frames[0].0.ends_with("-a.jpg"), "{}", frames[0].0);
+        assert!(frames[1].0.ends_with("-b.jpg"), "{}", frames[1].0);
+        for (p, _) in &frames {
+            let b = std::fs::read(p).unwrap();
+            assert!(b.starts_with(&[0xFF, 0xD8]));
+            assert!(b.len() > 500);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
 }

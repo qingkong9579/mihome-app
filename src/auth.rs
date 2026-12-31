@@ -727,7 +727,7 @@ fn cookie_header(s: &Session) -> String {
     pairs.join("; ")
 }
 
-async fn api_call(client: &reqwest::Client, s: &Session, path: &str, data: Value) -> Result<Value, String> {
+pub(crate) async fn api_call(client: &reqwest::Client, s: &Session, path: &str, data: Value) -> Result<Value, String> {
     let nonce = gen_nonce();
     let signed_nonce = B64.encode(Sha256::digest([b64d(&s.ssecurity), b64d(&nonce)].concat()));
     let data_str = serde_json::to_string(&data).unwrap_or_default();
@@ -1088,6 +1088,8 @@ pub async fn do_devices(app: &App) -> Result<Value, String> {
                 Some(o) => o.to_string(),
                 None => String::new(),
             };
+            // 米家官方设备封面：devPicInfo.logo / icon / icon_real… 与内置换图标目录 id。
+            let (icon_url, subclass_id) = crate::artwork::extract_device_artwork(d);
             json!({
                 "did": did,
                 "name": d.get("name").and_then(|x| x.as_str()).unwrap_or(""),
@@ -1101,6 +1103,8 @@ pub async fn do_devices(app: &App) -> Result<Value, String> {
                     Some(o) => o.to_string(),
                     None => String::new(),
                 },
+                "icon_url": icon_url,
+                "subclass_id": subclass_id,
                 // 固件版本藏在 extra.fw_version 里（充电站等设备的页面要显示）
                 "firmware": d
                     .get("extra")
