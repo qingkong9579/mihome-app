@@ -14,6 +14,7 @@
   - 自动检查可在卡片里开关（`settings.auto_update`，默认开）；关闭后仍可手动检查。
   - 单测覆盖版本比较、发布资产解析（优先 gpui exe、回退 zip）、更新器脚本内容、以及本地 mock 的 `fetch_release_at` 与「非 https 下载被拒绝」；已在真实仓库跑通「已是最新」路径。
   - **发布 CI（`.github/workflows/release.yml`）**：推送 `v*` 标签或手动触发即在 `windows-latest` 上 `cargo build --release`，用 `gh release create --generate-notes` 发布，并上传两个资产：裸 `mihome-gpui.exe`（自动更新就地替换，命名得分最高）与 `mihome-gpui-win-x86_64.zip`（全新安装完整包，含 exe + `assets/brand` + `assets/tools` + LICENSE + README）。资产命名与 `src/update.rs` 的解析规则对齐，详见 README「发布（Release / 自动更新）」。
+  - **CI 自动补 go2rtc.exe**：因 `.gitignore` 排除 `*.exe`，`assets/tools/go2rtc.exe` 不在仓库；工作流在构建前按 `go2rtc-VERSION.txt` 记录的版本从 `AlexxIT/go2rtc` 下载 `go2rtc_win64.zip`、解出 `go2rtc_windows_amd64.exe` 改名成 `go2rtc.exe` 一并打进 zip，让全新安装包的摄像头预览开箱即用（放在 build 之前，拉取失败秒级报错不浪费构建）。
 
 ## 0.5.0 — 2026-12-30（通用设备页 · AI 动态适配 · 官方插件摘要 · 摄像头 · 官方设备图片 · 诊断包）
 

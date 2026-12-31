@@ -70,7 +70,7 @@ cargo test --lib
 
 **资产命名约定（应用内自动更新依赖它，务必保持）**：
 - `mihome-gpui.exe` —— 裸 exe。`src/update.rs` 解析 `releases/latest` 时优先挑名字含 `gpui` / `win` / `x86_64` / `64` 的 `.exe`，这个命名得分最高，供已安装用户「下载并更新」时**就地替换 exe**（assets 沿用磁盘上已有的那份）。
-- `mihome-gpui-win-x86_64.zip` —— 完整包（exe + `assets/brand` + `assets/tools` + `LICENSE` + `README.md` 同目录），供**全新安装**；解压后 exe 会向上找到同目录的 `assets/brand`。
+- `mihome-gpui-win-x86_64.zip` —— 完整包（exe + `assets/brand` + `assets/tools` + `LICENSE` + `README.md` 同目录），供**全新安装**；解压后 exe 会向上找到同目录的 `assets/brand`。因 `.gitignore` 排除了 `*.exe`，`assets/tools/go2rtc.exe` 不在仓库里，工作流会在构建前按 `go2rtc-VERSION.txt` 记录的版本从 [AlexxIT/go2rtc](https://github.com/AlexxIT/go2rtc) 自动下载 `go2rtc_win64.zip`、解出 `go2rtc_windows_amd64.exe` 并改名成 `go2rtc.exe` 一并打进 zip，让摄像头预览开箱即用（拉取失败会快速报错，不会白跑一次完整构建）。
 
 发版步骤：
 1. 更新两处版本号：根 `Cargo.toml` 与 `src-gpui/Cargo.toml` 的 `version`（两者保持一致）。

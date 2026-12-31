@@ -73,6 +73,29 @@ jobs:
           "tag=$t" >> $env:GITHUB_OUTPUT
           "version=$($t.Substring(1))" >> $env:GITHUB_OUTPUT
 
+      - name: Fetch go2rtc (camera stream tool)
+        # 仓库 .gitignore 排除了 *.exe，所以 go2rtc.exe 不在检出里；这里按 go2rtc-VERSION.txt
+        # 记录的版本从 AlexxIT/go2rtc 下载 win64 包、解出 go2rtc_windows_amd64.exe 并改名成
+        # assets/tools/go2rtc.exe，让下面的打包步骤把摄像头工具一并放进 zip（全新安装开箱即用）。
+        # 放在 build 之前：万一 go2rtc 拉取失败可秒级报错，不必等 9 分钟构建。
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $verFile = Get-Content "assets/tools/go2rtc-VERSION.txt" -Raw
+          if ($verFile -match 'v\d+\.\d+\.\d+') { $g2v = $Matches[0] } else { throw "go2rtc-VERSION.txt 里找不到版本号" }
+          Write-Host "go2rtc version: $g2v"
+          $tmp = Join-Path $env:RUNNER_TEMP "go2rtc"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          gh release download "$g2v" --repo AlexxIT/go2rtc --pattern "go2rtc_win64.zip" --dir "$tmp"
+          Expand-Archive -Path (Join-Path $tmp "go2rtc_win64.zip") -DestinationPath $tmp -Force
+          $exe = Get-ChildItem -Path $tmp -Filter "go2rtc_windows_amd64.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "zip 内未找到 go2rtc_windows_amd64.exe" }
+          Copy-Item $exe.FullName "assets/tools/go2rtc.exe" -Force
+          $sz = (Get-Item "assets/tools/go2rtc.exe").Length
+          if ($sz -lt 1000000) { throw "go2rtc.exe 过小（$sz 字节），疑似下载异常" }
+          Write-Host "go2rtc.exe ready: $sz bytes"
+
       - name: Build release exe
         run: cargo build --release --manifest-path src-gpui/Cargo.toml
 
