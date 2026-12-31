@@ -88,7 +88,7 @@ cargo test --lib
 
 ## macOS 构建（GitHub Actions）
 
-仓库新增 `.github/workflows/macos.yml`，可在 Actions 里手动运行 `macOS Build`，选择 `both` / `arm64` / `x86_64`。它学习 [YunZiA/xiaomi-interconnect](https://github.com/YunZiA/xiaomi-interconnect) 的 macOS 打包思路，用 `scripts/package_macos.sh` 生成：
+仓库新增 `.github/workflows/macos.yml`，可在 Actions 里手动运行 `macOS Build`，选择 `both` / `arm64` / `x86_64`。推送 `v*` 标签时也会自动触发 macOS 构建并上传到对应 GitHub Release。手动运行时可填写 `release_tag`（留空则使用 `Cargo.toml` 推导出的 `v<version>`），并可用 `upload_release=false` 只生成 Actions artifact、不上传 release。它学习 [YunZiA/xiaomi-interconnect](https://github.com/YunZiA/xiaomi-interconnect) 的 macOS 打包思路，用 `scripts/package_macos.sh` 生成：
 
 ```text
 dist/mihome-gpui-<版本>-macos-<arch>.zip

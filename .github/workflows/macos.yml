@@ -12,9 +12,22 @@ on:
           - both
           - arm64
           - x86_64
+      release_tag:
+        description: '上传到已有 GitHub Release 的 tag；留空则使用 Cargo.toml 版本号推导出的 v<version>'
+        required: false
+        default: ''
+        type: string
+      upload_release:
+        description: '构建成功后上传到 GitHub Release'
+        required: false
+        default: true
+        type: boolean
+  push:
+    tags:
+      - "v*"
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -55,14 +68,72 @@ jobs:
             macos-cargo-
 
       - name: Build macOS package
-        if: ${{ github.event.inputs.arch == 'both' || github.event.inputs.arch == matrix.arch }}
+        if: ${{ github.event_name == 'push' || github.event.inputs.arch == 'both' || github.event.inputs.arch == matrix.arch }}
         shell: bash
         run: |
           chmod +x scripts/package_macos.sh
           ./scripts/package_macos.sh --arch "${{ matrix.arch }}"
 
+      - name: Resolve release target
+        id: release
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+          INPUT_UPLOAD: ${{ github.event.inputs.upload_release }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)"
+          tag=""
+          upload="false"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            tag="$REF_NAME"
+            upload="true"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$INPUT_UPLOAD" == "true" ]]; then upload="true"; fi
+            if [[ -n "$INPUT_TAG" ]]; then
+              tag="$INPUT_TAG"
+            elif [[ -n "$version" ]]; then
+              tag="v$version"
+            fi
+          fi
+          if [[ -z "$tag" ]]; then upload="false"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "upload=$upload" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure release exists
+        if: ${{ steps.release.outputs.upload == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::GitHub Release ${RELEASE_TAG} 不存在；macOS CI 只上传到已有 release，请先创建或指定 release_tag"
+            exit 1
+          fi
+
+      - name: Upload macOS artifacts to release
+        if: ${{ steps.release.outputs.upload == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/mihome-gpui-*macos-${{ matrix.arch }}.zip dist/mihome-gpui-*macos-${{ matrix.arch }}.zip.sha256 dist/mihome-gpui-*macos-${{ matrix.arch }}.dmg dist/mihome-gpui-*macos-${{ matrix.arch }}.dmg.sha256)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "::error::未找到 macOS release 产物"
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+          echo "已上传 macOS ${{ matrix.arch }} 产物到 ${RELEASE_TAG}"
+
       - name: Upload macOS artifact
-        if: ${{ github.event.inputs.arch == 'both' || github.event.inputs.arch == matrix.arch }}
+        if: ${{ github.event_name == 'push' || github.event.inputs.arch == 'both' || github.event.inputs.arch == matrix.arch }}
         uses: actions/upload-artifact@v4
         with:
           name: mihome-gpui-macos-${{ matrix.arch }}
