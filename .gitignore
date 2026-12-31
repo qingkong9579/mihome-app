@@ -3,6 +3,9 @@
 /gen/
 **/*.rs.bk
 
+# NSIS / macOS 打包临时目录
+/installer-stage/
+
 # 打包 / 发布用临时产物（Release 通过 GitHub Releases 分发，不进仓库）
 /dist/
 /release-assets/

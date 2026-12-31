@@ -5376,9 +5376,13 @@ fn brand_dir() -> &'static PathBuf {
     DIR.get_or_init(|| {
         if let Ok(exe) = std::env::current_exe() {
             for anc in exe.ancestors().skip(1).take(8) {
-                let candidate = anc.join("assets").join("brand");
-                if candidate.join("mi-logo.png").is_file() {
-                    return candidate;
+                for candidate in [
+                    anc.join("assets").join("brand"),
+                    anc.join("Resources").join("assets").join("brand"),
+                ] {
+                    if candidate.join("mi-logo.png").is_file() {
+                        return candidate;
+                    }
                 }
             }
         }

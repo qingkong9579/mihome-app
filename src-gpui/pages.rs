@@ -2020,11 +2020,11 @@ impl InstrumentApp {
                     .text_size(px(11.))
                     .text_color(ink3())
                     .child(if !tool_ready {
-                        "缺少 assets/tools/go2rtc.exe"
+                        format!("缺少 assets/tools/{}", mihome_app::camera::go2rtc_binary_name())
                     } else if !lan_ready {
-                        "未上报可用局域网地址，无法取流"
+                        "未上报可用局域网地址，无法取流".to_string()
                     } else {
-                        "启动后需数秒完成首帧握手"
+                        "启动后需数秒完成首帧握手".to_string()
                     }),
             );
         }

@@ -20,7 +20,7 @@ serde_json = "1"
 raw-window-handle = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 # 把 icons/icon.ico 嵌进 Windows exe：任务栏 / Alt+Tab 显示应用图标，而不是默认的通用图标。
 tauri-winres = "0.3"
 

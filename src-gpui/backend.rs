@@ -1267,7 +1267,10 @@ fn worker(rx: mpsc::Receiver<Cmd>, events: Events, cmd_tx: Sender<Cmd>) {
                     push_camera_fail(
                         &events,
                         &did,
-                        "未找到 go2rtc 画面源（assets/tools/go2rtc.exe）。请确认发布包完整，或设置环境变量 MIHOME_GO2RTC 指向 go2rtc.exe".into(),
+                        format!(
+                            "未找到 go2rtc 画面源（assets/tools/{}）。请确认发布包完整，或设置环境变量 MIHOME_GO2RTC 指向 go2rtc 可执行文件",
+                            camera::go2rtc_binary_name()
+                        ),
                     );
                     continue;
                 };

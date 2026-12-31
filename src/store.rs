@@ -29,7 +29,7 @@ pub fn dir() -> PathBuf {
     dir_cached().clone()
 }
 
-/// 数据目录：优先 %LOCALAPPDATA%\mihome-app；不可写时退到 %TEMP%\mihome-app，
+/// 数据目录：优先 %LOCALAPPDATA%\mihome-app（macOS 使用 ~/Library/Application Support/mihome-app）；
 /// 再退到程序目录。结果缓存，避免每次 IO 都探测一遍。
 fn dir_cached() -> &'static PathBuf {
     use std::sync::OnceLock;
@@ -45,6 +45,31 @@ fn dir_cached() -> &'static PathBuf {
         }
         if let Some(b) = local {
             candidates.push(b.join("mihome-app"));
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("mihome-app"),
+            );
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+                if !xdg.is_empty() {
+                    candidates.push(PathBuf::from(xdg).join("mihome-app"));
+                }
+            }
+            if let Ok(home) = std::env::var("HOME") {
+                candidates.push(
+                    PathBuf::from(home)
+                        .join(".local")
+                        .join("share")
+                        .join("mihome-app"),
+                );
+            }
         }
         candidates.push(std::env::temp_dir().join("mihome-app"));
         if let Ok(exe) = std::env::current_exe() {

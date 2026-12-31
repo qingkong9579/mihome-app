@@ -1,4 +1,5 @@
 //! 把应用图标（icons/icon.ico，小米 MI 图标）嵌入 Windows 可执行文件资源（任务栏 / Alt+Tab / 资源管理器）。
+#[cfg(windows)]
 fn main() {
     println!("cargo:rerun-if-changed=../icons/icon.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -21,4 +22,9 @@ fn main() {
         // 资源编译失败不应让所有构建都挂掉；打印原因，让 cargo 继续生成无图标的 exe。
         println!("cargo:warning=Windows icon resource failed: {e}");
     }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    println!("cargo:rerun-if-changed=../icons/icon.ico");
 }

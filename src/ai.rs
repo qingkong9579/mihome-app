@@ -272,21 +272,27 @@ pub fn api_key_path() -> PathBuf {
     crate::store::dir().join("ai_key.bin")
 }
 
-/// 保存 API Key（空字符串 = 删除已保存的 Key）。用当前 Windows 用户的 DPAPI 加密。
+/// 保存 API Key（空字符串 = 删除已保存的 Key）。Windows 用 DPAPI 加密；
+/// 非 Windows 暂无系统密钥库时回退为本机明文文件，读取时兼容两种格式。
 pub fn save_api_key(key: &str) -> Result<(), String> {
     let k = key.trim();
     if k.is_empty() {
         return clear_api_key();
     }
-    let enc = crate::dpapi::protect(k.as_bytes()).ok_or_else(|| "DPAPI 加密 API Key 失败".to_string())?;
     std::fs::create_dir_all(crate::store::dir()).map_err(|e| e.to_string())?;
-    std::fs::write(api_key_path(), enc).map_err(|e| format!("写入 AI Key 失败：{e}"))
+    let bytes = crate::dpapi::protect(k.as_bytes()).unwrap_or_else(|| k.as_bytes().to_vec());
+    std::fs::write(api_key_path(), bytes).map_err(|e| format!("写入 AI Key 失败：{e}"))
 }
 
 pub fn load_api_key() -> Option<String> {
-    let enc = std::fs::read(api_key_path()).ok()?;
-    let plain = crate::dpapi::unprotect(&enc)?;
-    String::from_utf8(plain).ok().filter(|s| !s.trim().is_empty())
+    let raw = std::fs::read(api_key_path()).ok()?;
+    if let Some(plain) = crate::dpapi::unprotect(&raw) {
+        let s = String::from_utf8(plain).ok()?;
+        if !s.trim().is_empty() {
+            return Some(s);
+        }
+    }
+    String::from_utf8(raw).ok().filter(|s| !s.trim().is_empty())
 }
 
 pub fn clear_api_key() -> Result<(), String> {

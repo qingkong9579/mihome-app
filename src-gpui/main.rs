@@ -4,7 +4,7 @@
 //!
 //! 原生窗口直接复用根库 `mihome_app` 的协议层；未登录时可进入内置演示快照。
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backend;
 mod charts;

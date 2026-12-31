@@ -301,10 +301,14 @@ pub fn streams_api_url(api_port: u16) -> String {
     format!("http://127.0.0.1:{api_port}/api/streams")
 }
 
-/// 依次查找 go2rtc：环境变量 `MIHOME_GO2RTC` → 数据目录 `camera/go2rtc.exe` →
-/// exe 所在目录及各级父目录的 `go2rtc.exe / tools / assets/tools / bin` → 当前工作目录。
+/// 依次查找 go2rtc：环境变量 `MIHOME_GO2RTC` → 数据目录 `camera/<go2rtc>` →
+/// exe 所在目录及各级父目录的 `<go2rtc> / tools / assets/tools / Resources/assets/tools / bin` → 当前工作目录。
 pub fn find_go2rtc() -> Option<PathBuf> {
     find_go2rtc_from(std::env::current_exe().ok().as_deref(), &crate::store::dir())
+}
+
+pub fn go2rtc_binary_name() -> &'static str {
+    if cfg!(windows) { "go2rtc.exe" } else { "go2rtc" }
 }
 
 pub fn find_go2rtc_from(exe: Option<&Path>, data_dir: &Path) -> Option<PathBuf> {
@@ -314,18 +318,20 @@ pub fn find_go2rtc_from(exe: Option<&Path>, data_dir: &Path) -> Option<PathBuf> 
             return Some(pb);
         }
     }
-    let mut candidates = vec![data_dir.join("camera").join("go2rtc.exe")];
+    let name = go2rtc_binary_name();
+    let mut candidates = vec![data_dir.join("camera").join(name)];
     if let Some(exe) = exe {
         for anc in exe.ancestors().skip(1).take(8) {
-            candidates.push(anc.join("go2rtc.exe"));
-            candidates.push(anc.join("tools").join("go2rtc.exe"));
-            candidates.push(anc.join("assets").join("tools").join("go2rtc.exe"));
-            candidates.push(anc.join("bin").join("go2rtc.exe"));
+            candidates.push(anc.join(name));
+            candidates.push(anc.join("tools").join(name));
+            candidates.push(anc.join("assets").join("tools").join(name));
+            candidates.push(anc.join("Resources").join("assets").join("tools").join(name));
+            candidates.push(anc.join("bin").join(name));
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("assets").join("tools").join("go2rtc.exe"));
-        candidates.push(cwd.join("go2rtc.exe"));
+        candidates.push(cwd.join("assets").join("tools").join(name));
+        candidates.push(cwd.join(name));
     }
     candidates.into_iter().find(|p| p.is_file())
 }

@@ -2615,7 +2615,11 @@ pub fn launch_browser_url(url: &str) -> (bool, i32) {
     }
     #[cfg(not(windows))]
     {
-        (std::process::Command::new("xdg-open").arg(url).spawn().is_ok(), 0)
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(not(target_os = "macos"))]
+        let opener = "xdg-open";
+        (std::process::Command::new(opener).arg(url).spawn().is_ok(), 0)
     }
 }
 
@@ -2761,10 +2765,17 @@ pub fn reveal_in_explorer(path: &str) -> (bool, i32) {
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string());
-        (std::process::Command::new("xdg-open")
+        #[cfg(target_os = "macos")]
+        let ok = std::process::Command::new("open")
+            .args(["-R", path])
+            .spawn()
+            .is_ok();
+        #[cfg(not(target_os = "macos"))]
+        let ok = std::process::Command::new("xdg-open")
             .arg(folder)
             .spawn()
-            .is_ok(), 0)
+            .is_ok();
+        (ok, 0)
     }
 }
 
@@ -2796,8 +2807,29 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = text;
-        false
+        #[cfg(target_os = "macos")]
+        {
+            use std::io::Write;
+            let Ok(mut child) = std::process::Command::new("pbcopy")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(text.as_bytes()).is_err() {
+                    return false;
+                }
+            }
+            child.wait().map(|s| s.success()).unwrap_or(false)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = text;
+            false
+        }
     }
 }
 

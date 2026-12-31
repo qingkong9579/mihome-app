@@ -1,0 +1,75 @@
+name: macOS Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: '打包架构'
+        required: false
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - arm64
+          - x86_64
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  MACOSX_DEPLOYMENT_TARGET: '13.0'
+
+concurrency:
+  group: macos-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    name: Build & package (${{ matrix.arch }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-${{ matrix.arch }}-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            macos-${{ matrix.arch }}-cargo-
+            macos-cargo-
+
+      - name: Build macOS package
+        if: ${{ github.event.inputs.arch == 'both' || github.event.inputs.arch == matrix.arch }}
+        shell: bash
+        run: |
+          chmod +x scripts/package_macos.sh
+          ./scripts/package_macos.sh --arch "${{ matrix.arch }}"
+
+      - name: Upload macOS artifact
+        if: ${{ github.event.inputs.arch == 'both' || github.event.inputs.arch == matrix.arch }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mihome-gpui-macos-${{ matrix.arch }}
+          path: |
+            dist/mihome-gpui-*macos-${{ matrix.arch }}.zip
+            dist/mihome-gpui-*macos-${{ matrix.arch }}.zip.sha256
+            dist/mihome-gpui-*macos-${{ matrix.arch }}.dmg
+            dist/mihome-gpui-*macos-${{ matrix.arch }}.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14
