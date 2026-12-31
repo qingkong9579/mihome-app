@@ -129,7 +129,16 @@ jobs:
           Copy-Item "icons/icon.ico" "$inst/icons/icon.ico" -Force
           Copy-Item "LICENSE" "$inst/LICENSE" -Force
           Copy-Item "README.md" "$inst/README.md" -Force
-          & makensis -DVERSION="$ver" -DSTAGE=installer-stage installer.nsi
+          # choco 装了 NSIS 但可能没进当前 pwsh 的 PATH，按已知安装位置定位 makensis
+          $makensis = @(
+            "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+            "$env:ProgramFiles\NSIS\makensis.exe",
+            "$env:ChocolateyInstall\bin\makensis.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $makensis) { $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source }
+          if (-not $makensis) { throw "找不到 makensis（NSIS 未安装？）" }
+          Write-Host "using makensis: $makensis"
+          & $makensis -DVERSION="$ver" -DSTAGE=installer-stage installer.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis 失败 ($LASTEXITCODE)" }
           Move-Item -Force "mihome-gpui-setup-$ver.exe" "dist/mihome-gpui-setup-$ver.exe"
           Get-ChildItem dist | ForEach-Object { "{0}  {1} bytes" -f $_.Name, $_.Length }
